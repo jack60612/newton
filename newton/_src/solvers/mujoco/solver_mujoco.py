@@ -6376,7 +6376,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             outputs=[
                 self.mjw_data.geom_xpos,
-                self.mjw_data.geom_xmat,
+                self.mjw_data.geom_xquat,
             ],
             device=self.model.device,
         )
@@ -6397,7 +6397,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             outputs=[
                 self.mjw_data.site_xpos,
-                self.mjw_data.site_xmat,
+                self.mjw_data.site_xquat,
             ],
             device=self.model.device,
         )

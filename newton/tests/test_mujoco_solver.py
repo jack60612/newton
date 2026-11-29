@@ -3241,6 +3241,31 @@ class TestMuJoCoSolverKinematicBodyProperties(unittest.TestCase):
         self.assertEqual(categories, {NewtonWarning})
 
 
+class TestMuJoCoDerivedPoseQuaternions(unittest.TestCase):
+    def test_static_geom_and_site_use_wxyz_quaternions(self):
+        from newton._src.solvers.mujoco.kernels import (  # noqa: PLC0415
+            sync_site_xposes_kernel,
+            sync_static_geom_xposes_kernel,
+        )
+
+        device = "cpu"
+        ids = wp.array([0], dtype=int, device=device)
+        positions = wp.array([[(1.0, 0.0, 0.0)]], dtype=wp.vec3, device=device)
+        body_positions = wp.array([[(0.0, 0.0, 0.0)]], dtype=wp.vec3, device=device)
+        root_half = np.sqrt(0.5)
+        rotations = wp.array([[(root_half, 0.0, 0.0, root_half)]], dtype=wp.quat, device=device)
+        local_rotations = wp.array([[(1.0, 0.0, 0.0, 0.0)]], dtype=wp.quat, device=device)
+        for kernel, inputs in (
+            (sync_static_geom_xposes_kernel, [ids, ids, positions, local_rotations, body_positions, rotations]),
+            (sync_site_xposes_kernel, [ids, positions, local_rotations, body_positions, rotations]),
+        ):
+            result_pos = wp.zeros((1, 1), dtype=wp.vec3, device=device)
+            result_quat = wp.zeros((1, 1), dtype=wp.quat, device=device)
+            wp.launch(kernel, dim=(1, 1), inputs=inputs, outputs=[result_pos, result_quat], device=device)
+            np.testing.assert_allclose(result_pos.numpy()[0, 0], [0.0, 1.0, 0.0], atol=1e-6)
+            np.testing.assert_allclose(result_quat.numpy()[0, 0], [root_half, 0.0, 0.0, root_half], atol=1e-6)
+
+
 class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
     def test_redundant_body_excludes_preserve_effective_geom_pairs(self):
         class Array:
