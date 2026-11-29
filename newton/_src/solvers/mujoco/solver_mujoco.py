@@ -6949,6 +6949,23 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
 
     @staticmethod
+    def _body_filters_requiring_excludes(model, colliding_shapes, body_filters, collision_type, collision_affinity):
+        """Keep only body exclusions not already enforced by the emitted geom masks."""
+        body_masks = {}
+        shape_body = model.shape_body.numpy()
+        for shape in colliding_shapes:
+            body = int(shape_body[shape])
+            if body < 0:
+                continue
+            contype, affinity = body_masks.get(body, (0, 0))
+            body_masks[body] = (contype | int(collision_type[shape]), affinity | int(collision_affinity[shape]))
+        for body_a, body_b in body_filters:
+            type_a, affinity_a = body_masks[int(body_a)]
+            type_b, affinity_b = body_masks[int(body_b)]
+            if (type_a & affinity_b) | (type_b & affinity_a):
+                yield body_a, body_b
+
+    @staticmethod
     def _find_body_collision_filter_pairs(
         model: Model,
         selected_bodies: np.ndarray,
@@ -9390,11 +9407,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 "Make sure each body belongs to an articulation or has a standalone joint to world."
             )
 
-        # Newton's filter pairs decide which bodies may touch: MuJoCo's own parent-child rule (a
-        # body's weld group against its parent's) stays off, and the body pairs Newton filters are
-        # exported as excludes, which also hold when one body is static. A per-world mesh layout
-        # exports no excludes; its per-slot masks carry the same pairs.
+        # Newton's filter pairs, rather than MuJoCo's parent-child rule, determine contacts.
         spec.option.disableflags = spec.option.disableflags | int(mujoco.mjtDisableBit.mjDSBL_FILTERPARENT)
+        # Omit exclusions already implied by the emitted geom masks.
+        collision_type = shape_mjc_contype if use_preserved_collision_masks else compiled_collision_type
+        collision_affinity = shape_mjc_conaffinity if use_preserved_collision_masks else compiled_collision_affinity
+        if collision_type is not None and collision_affinity is not None:
+            body_filters = self._body_filters_requiring_excludes(
+                model, colliding_shapes, body_filters, collision_type, collision_affinity
+            )
         for b1, b2 in body_filters:
             mb1, mb2 = body_mapping[b1], body_mapping[b2]
             spec.add_exclude(bodyname1=mj_bodies[mb1].name, bodyname2=mj_bodies[mb2].name)
