@@ -5016,6 +5016,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         """Whether the model contains CONNECT constraints synthesized from loop-closure joints (revolute or ball)."""
         self.connect_constraint_X_rel: wp.array2d[wp.transform] | None = None
         """Relative body pose ``inv(X_body2) * X_body1`` at the reference pose per MuJoCo CONNECT row, shape ``[world_count, neq]``."""
+        self._published_connect_anchor2: wp.array[wp.vec3] | None = None
+        self._published_connect_has_anchor2: wp.array[wp.int32] | None = None
         self.jnt_connect_hinge_side: wp.array2d[wp.int32] | None = None
         """Side (``-1`` or ``+1``) along the hinge axis of revolute loop-joint CONNECT rows, ``0`` otherwise, shape ``[world_count, neq]``."""
 
@@ -6192,6 +6194,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._update_model_properties()
             self._invalidate_contact_fast_path()
         if flags & ModelFlags.CONSTRAINT_PROPERTIES:
+            if self.has_connect_constraints:
+                wp.copy(self._published_connect_anchor2, self.model.mujoco.equality_constraint_anchor2)
+                wp.copy(self._published_connect_has_anchor2, self.model.mujoco.equality_constraint_has_anchor2)
             self._update_eq_properties()
             self._update_mimic_eq_properties()
         if flags & ModelFlags.TENDON_PROPERTIES:
@@ -10374,6 +10379,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._notify_ref_body_qd = wp.zeros(self.model.body_count, dtype=wp.spatial_vector, device=device)
 
         self.connect_constraint_X_rel = wp.zeros(self.mjc_eq_to_newton_eq.shape, dtype=wp.transform, device=device)
+        self._published_connect_anchor2 = wp.clone(self.model.mujoco.equality_constraint_anchor2)
+        self._published_connect_has_anchor2 = wp.clone(self.model.mujoco.equality_constraint_has_anchor2)
 
     def _update_solver_options(self, overridden_options: set[str] | None = None):
         """Update WORLD frequency solver options from Newton model to MuJoCo Warp.
@@ -11176,6 +11183,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjc_eq_to_newton_eq,
                 self.mjc_eq_to_newton_jnt,
                 model.mujoco.equality_constraint_type,
+                model.mujoco.equality_constraint_anchor,
+                self._published_connect_anchor2,
+                self._published_connect_has_anchor2,
                 self.jnt_connect_hinge_side,
                 model.joint_X_p,
                 model.joint_axis,
