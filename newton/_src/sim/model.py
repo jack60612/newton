@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from ..actuators.actuator import Actuator
     from ..actuators.power_supplies import PowerSupplyBase
     from ..geometry.optix import OptixShapes
+    from ..geometry.ray_opacity import RayOpacityTable
     from ..utils.heightfield import HeightfieldData
 
 
@@ -1214,6 +1215,8 @@ class Model:
         """Local-space AABB per shape (min/max) for mesh and gaussian shapes, shape ``[shape_count, 2]`` [m]."""
         self.bvh_shape_world_transforms: wp.array[wp.transformf] | None = None
         """World-space shape transforms computed during shape BVH build/refit, shape ``[shape_count]`` [m, unitless quaternion]."""
+        self._ray_opacity: RayOpacityTable | None = None
+        """Model-owned cutout resources for ray queries and rendering."""
 
         self.optix_shapes: OptixShapes | None = None
         """OptiX acceleration over selected shapes, the counterpart of :attr:`bvh_shapes` for
@@ -2314,9 +2317,11 @@ class Model:
             compute_shape_local_bounds,
             compute_shape_world_transforms_launch,
         )
+        from ..geometry.ray_opacity import RayOpacityTable  # noqa: PLC0415
 
         if self.shape_count == 0:
             return
+        self._ray_opacity = RayOpacityTable(self)
 
         device = self.device
         shape_count = self.shape_count
