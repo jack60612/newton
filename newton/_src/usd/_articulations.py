@@ -91,6 +91,7 @@ def _parse_articulations(
         for body in (joint_descriptions[str(joint_path)].body0, joint_descriptions[str(joint_path)].body1)
     }
     for path, desc in articulation_entries:
+        body_data = {}
         if warn_invalid_desc(path, desc):
             continue
         articulation_path = str(path)
