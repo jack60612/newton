@@ -102,6 +102,7 @@ from .kernels import (
     eval_mujoco_coupling_effective_mass_block_kernel,
     eval_mujoco_coupling_effective_mass_kernel,
     eval_mujoco_coupling_gravity_acceleration_kernel,
+    eval_standalone_root_ref_poses,
     frictionloss_force_from_efc_kernel,
     hinge_connect_anchor,
     mass_matrix_diagonal_kernel,
@@ -2546,9 +2547,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 raise ValueError(f"MjcActuator {prim.GetPath()} has unsupported number of targets: {len(target_paths)}")
             return str(target_paths[0])
 
-        def get_registered_string_values(attribute_name: str) -> list[str]:
+        def get_registered_string_values(importing_builder: ModelBuilder, attribute_name: str) -> list[str]:
             """Return registered string values for a custom attribute."""
-            attr = builder.custom_attributes.get(attribute_name)
+            attr = importing_builder.custom_attributes.get(attribute_name)
             if attr is None or attr.values is None:
                 return []
             if isinstance(attr.values, dict):
@@ -2559,6 +2560,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         def resolve_actuator_target(
             prim,
+            importing_builder: ModelBuilder,
         ) -> tuple[int, int, str]:
             """Resolve actuator target to (trntype, target_index, target_path).
 
@@ -2567,13 +2569,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             prim traversal order.
             """
             target_path = resolve_actuator_target_path(prim)
-            joint_dof_names = get_registered_string_values("mujoco:joint_dof_label")
+            joint_dof_names = get_registered_string_values(importing_builder, "mujoco:joint_dof_label")
             try:
                 return int(SolverMuJoCo.TrnType.JOINT), joint_dof_names.index(target_path), target_path
             except ValueError:
                 pass
 
-            tendon_names = get_registered_string_values("mujoco:tendon_label")
+            tendon_names = get_registered_string_values(importing_builder, "mujoco:tendon_label")
             try:
                 return int(SolverMuJoCo.TrnType.TENDON), tendon_names.index(target_path), target_path
             except ValueError:
@@ -2583,8 +2585,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # as shapes with the SITE flag in the builder.  We return a sentinel
             # target_index of 0 here; the actual site name will be resolved by
             # the SITE branch in ``_init_actuators`` via ``site_label_to_name``.
-            for i, label in enumerate(builder.shape_label):
-                if label == target_path and (builder.shape_flags[i] & ShapeFlags.SITE):
+            for i, label in enumerate(importing_builder.shape_label):
+                if label == target_path and (importing_builder.shape_flags[i] & ShapeFlags.SITE):
                     return int(SolverMuJoCo.TrnType.SITE), 0, target_path
 
             return -1, -1, target_path
@@ -2660,8 +2662,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # using actuator_target_label.
         def resolve_actuator_transmission_type(_: str, context: dict[str, Any]) -> int:
             """Resolve transmission type for a USD actuator prim from its target path."""
-            prim = context["prim"]
-            trntype, _target_idx, _target_path = resolve_actuator_target(prim)
+            trntype, _target_idx, _target_path = resolve_actuator_target(context["prim"], context["builder"])
             if trntype < 0:
                 return int(SolverMuJoCo.TrnType.JOINT)
             return trntype
@@ -2670,22 +2671,30 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             """Resolve target path label for a USD actuator prim."""
             return resolve_actuator_target_path(context["prim"])
 
-        def resolve_actuator_transmission_ids(_: str, context: dict[str, Any]) -> wp.vec2i:
-            """Preserve the optional reference site of a USD site transmission."""
+        def resolve_actuator_transmission_ids(_: str, context: dict[str, Any]) -> wp.vec2i | None:
+            """Resolve the optional reference site of a USD site transmission."""
             prim = context["prim"]
+            authored_attr = prim.GetAttribute("newton:mujoco:actuator_trnid")
+            authored = authored_attr.Get() if authored_attr and authored_attr.HasAuthoredValue() else None
             rel = prim.GetRelationship("mjc:refSite")
             reference_paths = rel.GetTargets() if rel else []
             if not reference_paths:
-                return wp.vec2i(-1, -1)
+                return None if authored is None else wp.vec2i(int(authored[0]), int(authored[1]))
             if len(reference_paths) != 1:
                 raise ValueError(
                     f"MjcActuator {prim.GetPath()} has unsupported number of reference sites: {len(reference_paths)}"
                 )
             reference_path = str(reference_paths[0])
-            for i, label in enumerate(builder.shape_label):
-                if label == reference_path and (builder.shape_flags[i] & ShapeFlags.SITE):
-                    return wp.vec2i(-1, i)
-            raise ValueError(f"MjcActuator {prim.GetPath()} references unknown site '{reference_path}'")
+            importing_builder = context["builder"]
+            shape = context["result"]["path_shape_map"].get(reference_path)
+            if shape is None or not importing_builder.shape_flags[shape] & ShapeFlags.SITE:
+                logger.warning(
+                    "MjcActuator %s references site '%s', which was not imported as a site; ignoring mjc:refSite.",
+                    prim.GetPath(),
+                    reference_path,
+                )
+                return None if authored is None else wp.vec2i(int(authored[0]), int(authored[1]))
+            return wp.vec2i(-1 if authored is None else int(authored[0]), shape)
 
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
@@ -7986,6 +7995,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # Keep fixed and dynamic roots separate because they use different MuJoCo body creation paths.
         joints_static_roots = joints_roots[joint_type[joints_roots] == JointType.FIXED].astype(np.int32)
         joints_dynamic_roots = joints_roots[joint_type[joints_roots] != JointType.FIXED].astype(np.int32)
+        # Reference FK needs standalone dynamic roots from every replicated world.
+        all_equality_joints = (
+            equality_loop_joint_mask(eq_constraint_target_kind, eq_constraint_target, model.joint_count)
+            if eq_constraint_target_kind is not None and eq_constraint_target is not None
+            else np.zeros(model.joint_count, dtype=bool)
+        )
+        all_tree = tree_joint_mask(joint_parent, joint_child, joint_articulation, model.body_count, all_equality_joints)
+        standalone_roots = np.flatnonzero(all_tree & (joint_articulation == -1) & (joint_type != JointType.FIXED))
+        self._standalone_dynamic_roots = wp.array(standalone_roots, dtype=wp.int32, device=model.device)
         # Every other unassigned joint closes a loop.
         joints_loop = selected_joints[~is_tree & unassigned].astype(np.int32)
 
@@ -11239,6 +11257,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         ref_qd: wp.array | None = None,
         ref_body_q: wp.array | None = None,
         ref_body_qd: wp.array | None = None,
+        standalone_roots: wp.array | None = None,
     ) -> wp.array:
         """Compute body transforms at the reference joint configuration.
 
@@ -11261,11 +11280,33 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ref_body_q = wp.zeros(model.body_count, dtype=wp.transform, device=model.device)
         if ref_body_qd is None:
             ref_body_qd = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=model.device)
+        # FK leaves standalone static bodies untouched.
+        wp.copy(ref_body_q, model.body_q)
 
         ref_state = State()
         ref_state.body_q = ref_body_q
         ref_state.body_qd = ref_body_qd
         eval_fk(model, ref_q, ref_qd, ref_state)
+        if standalone_roots is not None and len(standalone_roots):
+            wp.launch(
+                eval_standalone_root_ref_poses,
+                dim=len(standalone_roots),
+                inputs=[
+                    standalone_roots,
+                    model.joint_type,
+                    model.joint_child,
+                    model.joint_q_start,
+                    model.joint_qd_start,
+                    model.joint_dof_dim,
+                    model.joint_axis,
+                    model.joint_X_p,
+                    model.joint_X_c,
+                    ref_q,
+                    ref_qd,
+                ],
+                outputs=[ref_body_q],
+                device=model.device,
+            )
         return ref_body_q
 
     def _notify_connect_constraints_changed(
@@ -11296,6 +11337,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self._notify_ref_qd,
                 self._notify_ref_body_q,
                 self._notify_ref_body_qd,
+                self._standalone_dynamic_roots,
             )
             wp.launch(
                 update_connect_constraint_rel_xform_at_qref_kernel,

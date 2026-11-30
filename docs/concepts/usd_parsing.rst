@@ -85,6 +85,12 @@ WELD frame rotations use USD's scale/shear removal; translations retain affine
 scale. Static sites are imported when ``load_sites`` is enabled, independently
 of visual-loading flags. Multiple world-facing articulation branches retain
 their import placement; mobility overrides apply only to the first root.
+Excluded and equality joints do not take ownership of another articulation's
+bodies. Deferred descendants retain their articulation-root rebasing, and
+standalone body reference poses are preserved when computing CONNECT anchors.
+Site anchors are expressed in the imported rigid-body frame using double-precision
+USD positions. Subtree imports resolve scene angle units from the first
+non-ignored stage scene, including instance proxies.
 
 Per-axis joint armature
 ----------------------

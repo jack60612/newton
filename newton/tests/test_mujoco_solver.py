@@ -4409,6 +4409,67 @@ class TestMuJoCoSolverGeomProperties(unittest.TestCase):
 
 @requires(*MUJOCO_MODULES)
 class TestMuJoCoSolverEqualityConstraintProperties(unittest.TestCase):
+    def test_explicit_connect_force_survives_reset_and_releases(self):
+        import mujoco
+
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        body = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+        builder.add_articulation([builder.add_joint_free(child=body)])
+        constraint = _add_equality_constraint(
+            builder,
+            SolverMuJoCo.EqType.CONNECT,
+            body1=body,
+            body2=-1,
+            anchor=(0.0, 0.0, 0.0),
+            anchor2=(0.0, 0.0, 0.01),
+        )
+        solver = SolverMuJoCo(builder.finalize(device="cpu"), use_mujoco_cpu=True, disable_contacts=True)
+        row = np.flatnonzero(solver.mjc_eq_to_newton_eq.numpy()[0] == constraint)[0]
+        mujoco.mj_forward(solver.mj_model, solver.mj_data)
+        initial_force = solver.mj_data.qfrc_constraint.copy()
+        self.assertGreater(np.linalg.norm(initial_force), 0.0)
+        solver.mj_data.eq_active[row] = False
+        mujoco.mj_forward(solver.mj_model, solver.mj_data)
+        np.testing.assert_allclose(solver.mj_data.qfrc_constraint, 0.0, atol=1e-12)
+        mujoco.mj_resetData(solver.mj_model, solver.mj_data)
+        mujoco.mj_forward(solver.mj_model, solver.mj_data)
+        np.testing.assert_allclose(solver.mj_data.qfrc_constraint, initial_force, rtol=1e-6, atol=1e-12)
+
+    def test_connect_world_anchor_follows_replicated_transform(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                template = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(template)
+                body = template.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                template.add_articulation([template.add_joint_free(child=body)])
+                bodies = (-1, body) if reverse else (body, -1)
+                anchors = ((1.0, 2.0, 3.0), (-0.4, 0.5, 0.6))
+                _add_equality_constraint(
+                    template,
+                    SolverMuJoCo.EqType.CONNECT,
+                    body1=bodies[0],
+                    body2=bodies[1],
+                    anchor=anchors[0],
+                    anchor2=anchors[1],
+                )
+                xform = wp.transform(wp.vec3(4.0, -2.0, 1.0), wp.quat_rpy(0.2, -0.3, 0.4))
+                builder = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                builder.replicate(template, 2, xforms=[wp.transform_identity(), xform])
+                model = builder.finalize(device="cpu")
+                solver = SolverMuJoCo(model, disable_contacts=True)
+                mapping = solver.mjc_eq_to_newton_eq.numpy()
+                data = solver.mjw_model.eq_data.numpy()
+                world_endpoint = 0 if reverse else 1
+                for world in range(2):
+                    row = np.flatnonzero(mapping[world] >= 0)[0]
+                    actual = data[world, row, 3 * world_endpoint : 3 * world_endpoint + 3]
+                    expected = wp.vec3(*anchors[world_endpoint])
+                    if world:
+                        expected = wp.transform_point(xform, expected)
+                    np.testing.assert_allclose(actual, np.asarray(expected), atol=1e-6)
+
     def test_mjcf_site_connect_keeps_both_anchors(self):
         mjcf = """
         <mujoco>

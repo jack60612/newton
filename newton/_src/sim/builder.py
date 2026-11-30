@@ -4879,6 +4879,19 @@ class ModelBuilder:
             values = destination("anchor", targets)
             for target, point in zip(targets.ravel().tolist(), points.reshape(-1, 3), strict=True):
                 values[target] = wp.vec3.from_buffer_copy(point)
+        # The optional second CONNECT anchor is expressed in the second
+        # endpoint's frame, independently of the first anchor.
+        world_anchor2 = np.flatnonzero(
+            on_bodies & (kind == EqType.CONNECT) & (body2 < 0) & np.asarray(source("has_anchor2"), dtype=bool)
+        )
+        if len(world_anchor2):
+            anchors2 = source("anchor2")
+            points = pack_warp_values([anchors2[row] for row in world_anchor2.tolist()], wp.vec3)
+            points = quat_rotate_rows(xforms[:, None, 3:], points[None]) + xforms[:, None, :3]
+            targets = starts[:, None] + world_anchor2[None]
+            values = destination("anchor2", targets)
+            for target, point in zip(targets.ravel().tolist(), points.reshape(-1, 3), strict=True):
+                values[target] = wp.vec3.from_buffer_copy(point)
         welded = np.concatenate((world_first, world_second))
         if len(welded):
             relposes = source("relpose")

@@ -228,6 +228,61 @@ class TestUsdCollisionMasks(unittest.TestCase):
         self.assertGreater(wire_body, 0)
         self.assertEqual(int(solver.mj_model.body_weldid[wire_body]), 0)
 
+    def test_masks_keep_groups_and_support_materialized_filters(self):
+        for native_first in (True, False):
+            with self.subTest(native_first=native_first):
+                builder = self._builder()
+                cfg = newton.ModelBuilder.ShapeConfig(collision_group=2)
+                if native_first:
+                    builder.add_shape_sphere(builder.add_body(), radius=0.1, cfg=cfg)
+                _ = builder.shape_collision_filter_pairs
+                result = builder.add_usd(self._stage([[(1, 0)], [(1, 0)]]), load_visual_shapes=False)
+                if not native_first:
+                    builder.add_shape_sphere(builder.add_body(), radius=0.1, cfg=cfg)
+                model = builder.finalize(device="cpu")
+                imported = [result["path_shape_map"][f"/body{i}/shape0"] for i in range(2)]
+                self.assertEqual(model.shape_collision_group.numpy()[imported].tolist(), [1, 1])
+                self.assertEqual(len(model.shape_contact_pairs.numpy()), 0)
+
+    def test_masks_do_not_widen_nonpositive_groups(self):
+        for group in (0, -1):
+            with self.subTest(group=group):
+                builder = self._builder()
+                builder.default_shape_cfg.collision_group = group
+                result = builder.add_usd(self._stage([[(1, 1)], [(1, 1)]]), load_visual_shapes=False)
+                model = builder.finalize(device="cpu")
+                shapes = [result["path_shape_map"][f"/body{i}/shape0"] for i in range(2)]
+                self.assertEqual(len(model.shape_contact_pairs.numpy()), 0)
+                self.assertFalse(self._masks_allow(self._solver(model), *shapes))
+
+    def test_zero_masks_disable_collisions(self):
+        builder = self._builder()
+        for group in (1, 2):
+            cfg = newton.ModelBuilder.ShapeConfig(collision_group=group)
+            builder.add_shape_sphere(builder.add_body(), radius=0.1, cfg=cfg)
+        builder.default_shape_cfg.collision_group = 2
+        result = builder.add_usd(self._stage([[(0, 0)]]), load_visual_shapes=False)
+        model = builder.finalize(device="cpu")
+        shape = result["path_shape_map"]["/body0/shape0"]
+        self.assertEqual(int(model.shape_collision_group.numpy()[shape]), 0)
+        self.assertEqual(len(model.shape_contact_pairs.numpy()), 0)
+
+    def test_rejected_masks_on_same_body_do_not_emit_filters(self):
+        builder = self._builder()
+        builder.add_usd(self._stage([[(1, 0)] * 100]), load_visual_shapes=False)
+        self.assertEqual(len(builder.shape_collision_filter_pairs), 0)
+
+    def test_large_multi_domain_filters_do_not_widen(self):
+        builder = self._builder()
+        stage = self._stage([[(1, 1), (2, 2)] for _ in range(33)])
+        for i in range(33):
+            UsdGeom.Xformable(stage.GetPrimAtPath(f"/body{i}")).AddTranslateOp().Set((float(i), 0.0, 0.0))
+        for _ in range(4):
+            builder.add_usd(stage, load_visual_shapes=False)
+        model = builder.finalize(device="cpu")
+        with self.assertRaisesRegex(ValueError, "represent Newton collision filters exactly"):
+            self._solver(model)
+
     def test_unauthored_masks_have_no_domain(self):
         """Leave unauthored shapes outside preserved collision mask domains."""
         builder = self._builder()
