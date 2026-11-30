@@ -9433,6 +9433,27 @@ def Xform "Articulation" (
         self.assertFalse(bool(model.mujoco.equality_constraint_enabled.numpy()[0]))
 
     @requires("pxr.Usd")
+    def test_mjc_world_connect_remains_native(self):
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+        UsdPhysics.Scene.Define(stage, "/Scene")
+        body = UsdGeom.Xform.Define(stage, "/Body")
+        UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+        UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr(1.0)
+        joint = UsdPhysics.SphericalJoint.Define(stage, "/Connect")
+        joint.CreateBody0Rel().SetTargets([body.GetPath()])
+        joint.CreateExcludeFromArticulationAttr(True)
+        joint.GetPrim().SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=["MjcEqualityConnectAPI"]))
+        builder = newton.ModelBuilder()
+        result = builder.add_usd(stage)
+        self.assertNotIn("/Connect", result["path_joint_map"])
+        model = builder.finalize(device="cpu")
+        self.assertEqual(model.mujoco.equality_constraint_count, 1)
+        self.assertEqual(int(model.mujoco.equality_constraint_target_kind.numpy()[0]), int(MjcEqualityTargetKind.NONE))
+
+    @requires("pxr.Usd")
     def test_mjc_equality_connect_site_parsing(self):
         """Test that MjcEqualityConnectAPI on a spherical joint is parsed as a connect equality constraint."""
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics

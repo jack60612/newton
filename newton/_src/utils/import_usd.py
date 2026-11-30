@@ -2739,6 +2739,17 @@ def parse_usd(
     # builder's collapse logic can remap body/joint indices and adjust anchors/relposes
     # for any bodies that get merged.
     def _parse_mjc_equality_constraints():
+        articulated_bodies = {
+            body
+            for joint, articulation in enumerate(builder.joint_articulation)
+            if articulation >= 0
+            for body in (builder.joint_parent[joint], builder.joint_child[joint])
+        }
+        static_connect_bodies = {
+            body for body, mass in enumerate(builder.body_mass) if mass <= 0.0 and body not in articulated_bodies
+        }
+        static_connect_bodies.add(-1)
+
         def add_converted_loop_joint(
             eq_type: EqType,
             body1: int,
@@ -2819,7 +2830,12 @@ def parse_usd(
                         if (_is_world_target(target0) or target0 in path_body_map)
                         else site0_local_pos
                     )
-                    if convert_mjc_equality_constraints:
+                    # Standalone static/world endpoints have no articulation loop
+                    # target. Preserve their authoritative native equality instead.
+                    convert_connect = convert_mjc_equality_constraints and not (
+                        body0_idx in static_connect_bodies or body1_idx in static_connect_bodies
+                    )
+                    if convert_connect:
                         add_converted_loop_joint(
                             EqType.CONNECT,
                             body0_idx,
