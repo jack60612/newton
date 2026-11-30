@@ -3328,6 +3328,24 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
             for signature in solver.mj_model.exclude_signature
         }
 
+    @classmethod
+    def _body_pair_allowed(cls, model, solver, body_a, body_b):
+        """Check effective geom masks and body excludes for one-shape bodies."""
+        shape_bodies = model.shape_body.numpy()
+        geom_shapes = solver.mjc_geom_to_newton_shape.numpy()[0]
+        geoms = []
+        for body in (body_a, body_b):
+            matching = [geom for geom, shape in enumerate(geom_shapes) if shape >= 0 and shape_bodies[shape] == body]
+            if len(matching) != 1:
+                raise AssertionError(f"Expected one geom for body {body}, got {matching}")
+            geoms.append(matching[0])
+        a, b = geoms
+        masks_allow = bool(
+            (int(solver.mj_model.geom_contype[a]) & int(solver.mj_model.geom_conaffinity[b]))
+            or (int(solver.mj_model.geom_contype[b]) & int(solver.mj_model.geom_conaffinity[a]))
+        )
+        return masks_allow and tuple(sorted((body_a, body_b))) not in cls._excludes(solver)
+
     @staticmethod
     def _native_parent_filter_off(solver):
         import mujoco
@@ -3406,9 +3424,8 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
                 # each pair touches in both pipelines exactly when its hinge opted out
                 expected = int(not hand_filters) + int(not pair_filters)
                 self.assertEqual((newton_contacts, mujoco_contacts), (expected, expected))
-                excludes = self._excludes(solver)
-                self.assertEqual((min(hand, finger), max(hand, finger)) in excludes, hand_filters)
-                self.assertEqual((min(parent, child), max(parent, child)) in excludes, pair_filters)
+                self.assertEqual(self._body_pair_allowed(model, solver, hand, finger), not hand_filters)
+                self.assertEqual(self._body_pair_allowed(model, solver, parent, child), not pair_filters)
 
     @requires(*MUJOCO_MODULES)
     def test_collapsed_fixed_joints_keep_parent_filters_in_mujoco(self):
@@ -3539,8 +3556,9 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
 
         model = builder.finalize(device="cpu")
         solver = SolverMuJoCo(model, use_mujoco_contacts=True)
-        # A body without colliding shapes needs no excludes.
-        self.assertEqual(solver.mj_model.nexclude, 2)
+        # These filters are fully represented by the compiled geom masks;
+        # neither they nor a body without colliding shapes need body excludes.
+        self.assertEqual(solver.mj_model.nexclude, 0)
         mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
         contype = solver.mj_model.geom_contype
         conaffinity = solver.mj_model.geom_conaffinity
