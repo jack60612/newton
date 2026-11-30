@@ -57,6 +57,7 @@ from .collision_masks import (
     mujoco_mask_to_signed,
 )
 from .condim import finalize_condim, resolve_shape_condim, shapes_rolling_without_torsion, skip_imported_condim
+from .constant_refresh import ModelConstantsRefresh
 from .constants import (
     DEFAULT_LIMIT_SOLREF,
     FLOAT64_EPS,
@@ -5145,6 +5146,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._actuator_dampratio: wp.array2d[float] | None = None
         self._dampratio_moment: wp.array2d[float] | None = None
         self._dampratio_inv_mass_moment: wp.array2d[float] | None = None
+        self._dampratio_solve_scratch: wp.array2d[float] | None = None
         self._notify_body_flags: wp.array[wp.int32] | None = None
         self._notify_joint_armature: wp.array[float] | None = None
         self._notify_joint_rest_q: wp.array[float] | None = None
@@ -6258,6 +6260,20 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             aabb = self._canonical_bvh_aabb[adr : adr + num]
             # Rotated boxes grow into their enclosing AABB, so always start from the compiled ones.
             m.bvh_aabb[adr : adr + num] = np.hstack((aabb[:, :3] @ r.T + offset, aabb[:, 3:] @ np.abs(r).T))
+
+    def prepare_model_constants_refresh(self) -> ModelConstantsRefresh:
+        """Prepare a graph-safe, per-world refresh for fixed-layout numeric releases.
+
+        Call before graph capture and before retaining views of derived buffers.
+        The caller publishes source and live numeric values, then invokes the
+        returned workspace with a per-world boolean mask before integration.
+        Topology, reference poses, body flags and limits must remain fixed.
+        Requires MuJoCo Warp's masked grouped ``set_const`` and ``Const0Workspace``.
+        """
+        if self.use_mujoco_cpu:
+            raise ValueError("Prepared constants refresh requires the MuJoCo Warp backend")
+        with self._scoped_mujoco_warp_execution():
+            return ModelConstantsRefresh(self)
 
     @override
     def notify_model_changed(self, flags: ModelFlags | int) -> None:
@@ -10948,7 +10964,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         mujoco.mj_factorM(m, d)
         mujoco.mj_transmission(m, d)
 
-    def _set_const_0(self, lock_kinematic: bool = True) -> None:
+    def _set_const_0(self, lock_kinematic: bool = True, workspace=None, world_mask: wp.array | None = None) -> None:
         """Recompute MuJoCo's qpos0-dependent model constants and resolve ``dampratio`` placeholders.
 
         MuJoCo resolves ``dampratio`` only when compiling, so Newton resolves it here from each world's
@@ -10967,7 +10983,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if not invweight or actuator not in self._dampratio_invweight_actuators
         ]
         if lock or solve:
-            self._update_physical_qpos0_inertia(lock, solve)
+            self._update_physical_qpos0_inertia(lock, solve, workspace)
         if lock:
             self._update_dof_armature(lock=True)
         if self.use_mujoco_cpu:
@@ -10976,7 +10992,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         else:
             m = self.mjw_model
             groups = self._mujoco_warp.SetConstGroup
-            self._mujoco_warp.set_const(m, self.mjw_data, groups=groups.KIN0 | groups.INERT0)
+            if workspace is None:
+                self._mujoco_warp.set_const(m, self.mjw_data, groups=groups.KIN0 | groups.INERT0)
+            else:
+                self._mujoco_warp.set_const(
+                    m, self.mjw_data, groups=groups.KIN0 | groups.INERT0, workspace=workspace, world_mask=world_mask
+                )
             if invweight:
                 wp.launch(
                     resolve_actuator_dampratio_invweight_kernel,
@@ -11010,6 +11031,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if not self.use_mujoco_cpu:
             self._dampratio_moment = wp.empty((self.mjw_data.nworld, self.mj_model.nv), dtype=float, device=device)
             self._dampratio_inv_mass_moment = wp.empty_like(self._dampratio_moment)
+            self._dampratio_solve_scratch = wp.empty_like(self._dampratio_moment)
             if self._notify_qpos_saved is None:
                 self._notify_qpos_saved = wp.empty_like(self.mjw_data.qpos)
 
@@ -11054,7 +11076,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._dampratio_invweight_dofs = wp.array(dofs[selected], dtype=wp.int32, device=device)
         self._dampratio_invweight_tendons = wp.array(tendons[selected], dtype=wp.int32, device=device)
 
-    def _update_physical_qpos0_inertia(self, lock: bool, dampratio_actuators: list[int]) -> None:
+    def _update_physical_qpos0_inertia(self, lock: bool, dampratio_actuators: list[int], workspace=None) -> None:
         """Evaluate the physical qpos0 inertia for kinematic root locking and ``dampratio`` damping.
 
         On MuJoCo Warp this assembles only the mass matrix, since a second ``set_const_0`` would double every
@@ -11078,7 +11100,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if m.ntendon:
             from mujoco_warp._src.smooth import tendon_armature
 
-            self._mujoco_warp.tendon(m, d)
+            if workspace is None:
+                self._mujoco_warp.tendon(m, d)
+            else:
+                self._mujoco_warp.tendon(m, d, wrap_geom_xpos=workspace.wrap_geom_xpos)
         self._mujoco_warp.crb(m, d)
         if m.ntendon:
             tendon_armature(m, d)
@@ -11092,7 +11117,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             )
         if dampratio_actuators:
             self._mujoco_warp.factor_m(m, d)
-            self._mujoco_warp.transmission(m, d)
+            if workspace is None:
+                self._mujoco_warp.transmission(m, d)
+            else:
+                self._mujoco_warp.transmission(m, d, moment_nnz=workspace.moment_nnz, ncon=workspace.ncon)
             moment, inv_mass_moment = self._dampratio_moment, self._dampratio_inv_mass_moment
             for actuator in dampratio_actuators:
                 wp.launch(
@@ -11102,7 +11130,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     outputs=[moment],
                     device=self.model.device,
                 )
-                self._mujoco_warp.solve_m(m, d, inv_mass_moment, moment)
+                self._mujoco_warp.solve_m(m, d, inv_mass_moment, moment, x_scratch=self._dampratio_solve_scratch)
                 wp.launch(
                     resolve_actuator_dampratio_kernel,
                     dim=d.nworld,
