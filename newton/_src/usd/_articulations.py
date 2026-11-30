@@ -72,8 +72,8 @@ def _parse_articulations(
     from pxr import Sdf, UsdPhysics
 
     parent_prim = None
-    body_data = {}
     for path, desc in articulation_entries:
+        body_data = {}
         if warn_invalid_desc(path, desc):
             continue
         articulation_path = str(path)
@@ -112,6 +112,18 @@ def _parse_articulations(
             articulation_custom_attrs = usd.get_custom_attribute_values(parent_prim, builder_custom_attr_articulation)
         if verbose and articulation_custom_attrs:
             logger.info("Extracted articulation custom attributes: %s", articulation_custom_attrs)
+        # Excluded and equality joints do not establish articulation ownership.
+        tree_body_paths = set()
+        for p in desc.articulatedJoints:
+            joint_path = str(p)
+            joint_desc = joint_descriptions[joint_path]
+            if joint_path not in mjc_equality_connect_or_weld_paths and not joint_desc.excludeFromArticulation:
+                tree_body_paths.update((str(joint_desc.body0), str(joint_desc.body1)))
+        if not tree_body_paths:
+            if articulation_path in body_specs:
+                tree_body_paths.add(articulation_path)
+            else:
+                tree_body_paths.update(str(p) for p in desc.articulatedBodies)
         body_ids = {}
         body_labels = []
         current_body_id = 0
@@ -122,6 +134,9 @@ def _parse_articulations(
         # Include structural endpoints omitted by USD when an articulation
         # descriptor contains several world-facing branches.
         articulated_body_keys = {str(p) for p in articulated_bodies}
+        if articulation_path in tree_body_paths and articulation_path not in articulated_body_keys:
+            articulated_bodies.append(path)
+            articulated_body_keys.add(articulation_path)
         for p in desc.articulatedJoints:
             joint_path = str(p)
             joint_desc = joint_descriptions[joint_path]
@@ -137,6 +152,8 @@ def _parse_articulations(
                 continue
             key = str(p)
             if key in ignored_body_paths:
+                continue
+            if key not in tree_body_paths:
                 continue
 
             usd_prim = stage.GetPrimAtPath(p)
