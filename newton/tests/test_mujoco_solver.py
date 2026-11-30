@@ -23,7 +23,6 @@ import newton
 from newton import BodyFlags, JointType, Mesh, ModelFlags, NewtonDeprecationWarning, NewtonWarning
 from newton._src.core.types import vec5
 from newton._src.sim.enums import friction_mode_from_condim
-from newton._src.solvers.mujoco.collision_masks import MUJOCO_COLLISION_MASK_UNSET
 from newton._src.solvers.mujoco.constants import (
     DEFAULT_LIMIT_SOLREF,
     FLOAT64_EPS,
@@ -86,8 +85,8 @@ class TestMuJoCoSolver(unittest.TestCase):
             {name.removeprefix("mjJNT_"): int(member) for name, member in mujoco.mjtJoint.__members__.items()},
         )
 
-    def test_collision_coloring_uses_all_32_mujoco_mask_bits(self):
-        """Verify that graph-color fallback uses bits 0 through 31 before degrading to MuJoCo defaults."""
+    def test_collision_mask_compiler_limits_fail_closed(self):
+        """Reject inexact native masks instead of degrading to collide-all colors."""
         clique_size = 33
         isolated_shape_count = 24
         shape_count = clique_size + isolated_shape_count
@@ -110,22 +109,8 @@ class TestMuJoCoSolver(unittest.TestCase):
                 builder.add_shape_collision_filter_pair(*pair)
 
         model = builder.finalize(device="cpu")
-        colors = SolverMuJoCo._color_collision_shapes(model, np.arange(model.shape_count))
-        np.testing.assert_array_equal(np.sort(np.unique(colors)), np.arange(33))
-
-        solver = SolverMuJoCo(model, use_mujoco_cpu=True)
-        expected_masks = {SolverMuJoCo._collision_color_masks(color) for color in range(33)}
-        actual_masks = {
-            (int(contype), int(conaffinity))
-            for contype, conaffinity in zip(
-                solver.mj_model.geom_contype,
-                solver.mj_model.geom_conaffinity,
-                strict=True,
-            )
-        }
-        self.assertEqual(actual_masks, expected_masks)
-        self.assertIn((-2147483648, 2147483647), actual_masks)
-        self.assertIn((1, 1), actual_masks)
+        with self.assertRaisesRegex(ValueError, "Cannot represent Newton collision filters exactly"):
+            SolverMuJoCo(model, use_mujoco_cpu=True)
 
     def test_tolerance_options(self):
         """Test that tolerance and ls_tolerance options are properly set on the MuJoCo Warp model."""
@@ -3580,8 +3565,8 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
                 self.assertEqual(actual, expected, f"MuJoCo pair {(shape_a, shape_b)}")
 
     @requires(*MUJOCO_MODULES)
-    def test_falls_back_when_exact_masks_exceed_32_bits(self):
-        """Fall back for a graph that provably needs 33 mask bits."""
+    def test_rejects_native_graphs_exceeding_32_bits(self):
+        """Reject unrepresentable native masks while retaining Newton-generated contacts."""
         builder = newton.ModelBuilder()
         for index, group in enumerate(np.repeat(np.arange(1, 34), 2)):
             body = builder.add_link(label=f"body_{index}")
@@ -3590,10 +3575,59 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
             cfg = newton.ModelBuilder.ShapeConfig(collision_group=int(group))
             builder.add_shape_sphere(body, radius=0.1, cfg=cfg, label=f"shape_{index}")
 
-        with warnings.catch_warnings():
-            warnings.filterwarnings("error", message=r"The selected Newton collision graph.*")
-            solver = SolverMuJoCo(builder.finalize(device="cpu"), use_mujoco_contacts=True)
+        model = builder.finalize(device="cpu")
+        with self.assertRaisesRegex(ValueError, "Cannot represent Newton collision filters exactly"):
+            SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=True)
+        solver = SolverMuJoCo(model, use_mujoco_contacts=False)
         self.assertEqual(solver.mj_model.ngeom, 66)
+        self.assertTrue(np.all(solver.mj_model.geom_contype == 0))
+        self.assertTrue(np.all(solver.mj_model.geom_conaffinity == 0))
+
+    def test_exact_coloring_survives_bounded_mask_compiler_limits(self):
+        """Keep exact native coloring at 32 colors and above the compiler's shape cap."""
+        import mujoco
+
+        for shape_count, clique_size in ((61, 32), (257, 3)):
+            with self.subTest(shape_count=shape_count, clique_size=clique_size):
+                builder = newton.ModelBuilder()
+                for index in range(shape_count):
+                    body = builder.add_link(
+                        xform=wp.transform(wp.vec3(float(index), 0.0, 0.0), wp.quat_identity()),
+                        label=f"body_{index}",
+                    )
+                    joint = builder.add_joint_free(body)
+                    builder.add_articulation([joint])
+                    builder.add_shape_sphere(body, radius=0.1, label=f"shape_{index}")
+                expected = set(itertools.combinations(range(clique_size), 2))
+                for pair in itertools.combinations(range(shape_count), 2):
+                    if pair not in expected:
+                        builder.add_shape_collision_filter_pair(*pair)
+                model = builder.finalize(device="cpu")
+                compiled = SolverMuJoCo._compile_newton_collision_masks(model, np.arange(shape_count))
+                self.assertFalse(compiled.exact)
+                solver = SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=True)
+                body_filters = solver._find_body_collision_filter_pairs(
+                    model, np.arange(model.body_count), np.arange(shape_count)
+                )
+                colors = solver._compile_exact_collision_color_masks(model, np.arange(shape_count), body_filters, [])
+                self.assertIsNotNone(colors)
+                self.assertEqual(len(np.unique(colors[0])), clique_size)
+                if clique_size == 32:
+                    self.assertIn(np.uint32(1 << 31), colors[0])
+                # Constructor poses are separated. Exercise the complete graph
+                # with collision detection only, without solving overlap forces.
+                data = mujoco.MjData(solver.mj_model)
+                for joint in range(solver.mj_model.njnt):
+                    address = int(solver.mj_model.jnt_qposadr[joint])
+                    data.qpos[address : address + 3] = 0.0
+                mujoco.mj_kinematics(solver.mj_model, data)
+                mujoco.mj_collision(solver.mj_model, data)
+                mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+                actual = {
+                    tuple(sorted((int(mapping[contact.geom1]), int(mapping[contact.geom2]))))
+                    for contact in data.contact[: data.ncon]
+                }
+                self.assertEqual(actual, expected)
 
     @requires(*MUJOCO_MODULES)
     def test_large_graph_keeps_collision_groups_exact(self):
@@ -5568,7 +5602,12 @@ class TestMuJoCoSolverNewtonContacts(unittest.TestCase):
         solver = SolverMuJoCo(model, use_mujoco_contacts=False)
 
         self.assertGreaterEqual(solver.mjw_data.naconmax, model.rigid_contact_max)
-        self.assertEqual(solver.mjw_data.njmax, baseline_solver.mjw_data.njmax)
+        # Native sphere-plane collision has one contact, while Newton's
+        # conservative primitive-pair budget reserves five. Both allocations
+        # are per world, not multiplied by the 64 cloned worlds.
+        self.assertEqual(baseline_solver.mjw_data.njmax, 4)
+        self.assertEqual(solver.mjw_data.njmax, 20)
+        self.assertGreaterEqual(solver.mjw_data.njmax, baseline_solver.mjw_data.njmax)
 
     def test_sphere_rolls_without_slip_with_newton_contacts(self):
         radius = 0.1
@@ -8427,6 +8466,7 @@ class TestMuJoCoAttributes(unittest.TestCase):
 
     @requires("pxr.Usd", *MUJOCO_MODULES)
     def test_custom_attributes_from_usd(self):
+        """Import custom geometry metadata with supported standalone world roots."""
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
         stage = Usd.Stage.CreateInMemory()
@@ -8459,8 +8499,8 @@ class TestMuJoCoAttributes(unittest.TestCase):
         np.testing.assert_array_equal(solver.mjw_model.geom_condim.numpy(), [6])
 
     @requires("pxr.Usd")
-    def test_collision_masks_ignore_mjc_usd_attributes(self):
-        """Warn about and ignore ``mjc:contype`` and ``mjc:conaffinity``, which MjcPhysics does not define."""
+    def test_collision_masks_import_mjc_usd_attributes(self):
+        """Preserve authored MuJoCo collision masks on USD shapes."""
         from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
         stage = Usd.Stage.CreateInMemory()
@@ -8473,18 +8513,10 @@ class TestMuJoCoAttributes(unittest.TestCase):
 
         builder = newton.ModelBuilder()
         SolverMuJoCo.register_custom_attributes(builder)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            builder.add_usd(stage)
+        builder.add_usd(stage)
         model = builder.finalize()
-
-        messages = [str(w.message) for w in caught if issubclass(w.category, NewtonWarning)]
-        for name in ("mjc:contype", "mjc:conaffinity"):
-            self.assertEqual(
-                sum(f"Ignoring '{name}' on /body" in message for message in messages), 1, msg=f"{name}: {messages}"
-            )
-        self.assertEqual(model.mujoco.contype.numpy().tolist(), [MUJOCO_COLLISION_MASK_UNSET])
-        self.assertEqual(model.mujoco.conaffinity.numpy().tolist(), [MUJOCO_COLLISION_MASK_UNSET])
+        self.assertEqual(model.mujoco.contype.numpy().tolist(), [2])
+        self.assertEqual(model.mujoco.conaffinity.numpy().tolist(), [4])
 
     def test_invalid_tendon_joint_range_remains_unowned(self):
         """Keep a tendon unowned when its joint range exceeds the available rows."""
