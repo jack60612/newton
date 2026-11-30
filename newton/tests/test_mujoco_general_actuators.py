@@ -2086,7 +2086,7 @@ class TestMuJoCoSiteActuators(unittest.TestCase):
         solver = SolverMuJoCo(model, iterations=1, disable_contacts=True, include_sites=False)
         np.testing.assert_array_equal(solver.mj_model.actuator_trnid[0], native_model.actuator_trnid[0])
 
-    @unittest.skipUnless(USD_AVAILABLE, "Requires usd-core")
+    @requires("pxr.Usd", *MUJOCO_MODULES)
     def test_site_actuator_refsite_from_usd_matches_mjcf(self):
         """USD and MJCF site transmissions compile with the same reference site."""
         from pxr import Usd

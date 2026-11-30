@@ -9620,6 +9620,7 @@ def Xform "Articulation" (
     @requires("pxr.Usd", *MUJOCO_MODULES)
     def test_mjc_equality_connect_between_articulations(self):
         """External CONNECT endpoints must not consume another articulation's bodies."""
+        import mujoco
         from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
 
         stage = Usd.Stage.CreateInMemory()
@@ -9671,7 +9672,14 @@ def Xform "Articulation" (
                         )
                     model = builder.finalize(device="cpu")
                     solver = SolverMuJoCo(model, use_mujoco_cpu=True, njmax=16, nconmax=0)
-                    self.assertEqual(solver.mj_model.neq, 1)
+                    # Movable roots also receive inactive welds so they can be
+                    # switched to kinematic at runtime.
+                    connect_rows = np.flatnonzero(solver.mj_model.eq_type == mujoco.mjtEq.mjEQ_CONNECT)
+                    weld_rows = np.flatnonzero(solver.mj_model.eq_type == mujoco.mjtEq.mjEQ_WELD)
+                    self.assertEqual(len(connect_rows), 1)
+                    self.assertEqual(len(weld_rows), 2)
+                    self.assertTrue(solver.mj_model.eq_active0[connect_rows[0]])
+                    self.assertFalse(np.any(solver.mj_model.eq_active0[weld_rows]))
                     self.assertEqual(solver.mj_model.nv, 12)
 
     @requires("pxr.Usd")
