@@ -1313,6 +1313,11 @@ from :github:`newton/_src/solvers/mujoco/kernels.py` — see
 Solver options
 --------------
 
+``skip_unconstrained_trees=True`` opts the MuJoCo Warp CG solver into
+skipping kinematic trees without constraint rows while preserving their smooth
+accelerations. It defaults to false and requires a MuJoCo Warp build providing
+the corresponding option. Compact sleeping solves are not supported.
+
 MuJoCo solver parameters follow a three-level resolution priority:
 
 1. **Constructor argument** passed to :class:`~newton.solvers.SolverMuJoCo`
