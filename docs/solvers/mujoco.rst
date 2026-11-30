@@ -1310,6 +1310,27 @@ from :github:`newton/_src/solvers/mujoco/kernels.py` — see
 `Code pointers`_ for the full anchor list.
 
 
+Captured numeric-property releases
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Call :meth:`~newton.solvers.SolverMuJoCo.prepare_model_constants_refresh` before
+capture and before retaining derived-buffer views. After changing both Newton
+source properties and live MuJoCo Warp numeric properties, call the returned
+workspace before integration with a borrowed device boolean mask of shape
+``(nworld,)``. It recomputes selected worlds' qpos0-dependent constants, limit
+gains and CONNECT anchors, invalidates the contact cache, and wakes those worlds.
+Unselected worlds retain their derived values. CUDA capture skips an empty mask
+with a device conditional.
+
+This fixed-layout interface supports numeric release of armature, damping,
+passive stiffness, equality enable, tendon stiffness/damping and actuator
+gain/bias. Topology, reference poses, body flags, limits, transmissions and
+solref configuration must remain fixed; use ordinary model notification for
+those changes. The workspace is not reentrant and must be recreated if model
+buffers or topology change. It requires MuJoCo Warp's reusable ``Const0Workspace``
+and world-masked grouped ``set_const``.
+
+
 Solver options
 --------------
 
