@@ -119,17 +119,19 @@ def _parse_articulations(
         if verbose:
             logger.info("Bodies under articulation %s:%s", path, "".join(f"\n\t{p!s}" for p in desc.articulatedBodies))
         articulated_bodies = list(desc.articulatedBodies)
-        if any(p != Sdf.Path.emptyPath for p in articulated_bodies):
-            # USD lists a link only as the neighbor of another link, which misses a link whose joints
-            # all lead to the world. Alone, such a link stays outside the articulations.
-            world_links = set()
-            for p in desc.articulatedJoints:
-                joint_desc = joint_descriptions[str(p)]
-                for body, other in ((joint_desc.body0, joint_desc.body1), (joint_desc.body1, joint_desc.body0)):
-                    if other == Sdf.Path.emptyPath and str(body) in body_specs:
-                        world_links.add(body)
-            if not world_links.issubset(articulated_bodies):
-                articulated_bodies = sorted({*articulated_bodies, *world_links})
+        # Include structural endpoints omitted by USD when an articulation
+        # descriptor contains several world-facing branches.
+        articulated_body_keys = {str(p) for p in articulated_bodies}
+        for p in desc.articulatedJoints:
+            joint_path = str(p)
+            joint_desc = joint_descriptions[joint_path]
+            if joint_path in mjc_equality_connect_or_weld_paths or joint_desc.excludeFromArticulation:
+                continue
+            for body in (joint_desc.body0, joint_desc.body1):
+                key = str(body)
+                if key in body_specs and key not in articulated_body_keys:
+                    articulated_bodies.append(body)
+                    articulated_body_keys.add(key)
         for p in articulated_bodies:
             if p == Sdf.Path.emptyPath:
                 continue
@@ -258,10 +260,9 @@ def _parse_articulations(
 
             # insert the remaining joints in topological order
             for joint_id, i in enumerate(sorted_joints):
-                if joint_id == 0 and first_joint_parent == -1:
-                    # The root joint connects to the world (parent_id=-1).
-                    # If base_joint or floating is specified, override the USD's root joint.
-                    if base_joint is not None or floating is not None:
+                if joint_edges[i][0] == -1:
+                    # Place every world-facing root; only the first is overridden.
+                    if joint_id == 0 and (base_joint is not None or floating is not None):
                         # Get the child body of the root joint
                         root_joint_child = joint_edges[sorted_joints[0]][1]
                         if bodies_follow_joint_ordering:
