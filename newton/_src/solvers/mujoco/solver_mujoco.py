@@ -958,19 +958,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
 
     @staticmethod
-    def _warn_unsupported_usd_collision_mask(value: Any, context: dict[str, Any]) -> None:
-        """Warn that a USD collision mask is ignored and leave the shape's mask unset."""
-        warnings.warn(
-            f"Ignoring '{context['attr'].usd_attribute_name}' on {context['prim'].GetPath()}: the MjcPhysics "
-            "schema does not define it, and Newton does not read MuJoCo collision masks from USD. Express "
-            "collision filtering with newton:selfCollisionEnabled, PhysicsFilteredPairsAPI, or "
-            "PhysicsCollisionGroup.",
-            NewtonWarning,
-            stacklevel=_external_warning_stacklevel(),
-        )
-        return None
-
-    @staticmethod
     def _parse_enable_disable(value: str | bool | int, context: dict[str, Any] | None = None) -> bool:
         """Parse MuJoCo enable/disable values."""
         if isinstance(value, bool | np.bool_):
@@ -1562,9 +1549,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 dtype=wp.int64,
                 default=MUJOCO_COLLISION_MASK_UNSET,
                 namespace="mujoco",
-                # MjcPhysics does not define this name; read it only to warn that it is ignored.
                 usd_attribute_name="mjc:contype",
-                usd_value_transformer=cls._warn_unsupported_usd_collision_mask,
                 mjcf_attribute_name="contype",
             )
         )
@@ -1577,11 +1562,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 default=MUJOCO_COLLISION_MASK_UNSET,
                 namespace="mujoco",
                 usd_attribute_name="mjc:conaffinity",
-                usd_value_transformer=cls._warn_unsupported_usd_collision_mask,
                 mjcf_attribute_name="conaffinity",
             )
         )
-        # Record which add_mjcf() call supplied each shape's masks. This is not
+        # Record which import supplied each shape's masks. This is not
         # another mask: it prevents equal bit numbers from separate files from
         # being treated as if they were authored together.
         builder.add_custom_attribute(
@@ -2684,6 +2668,23 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             """Resolve target path label for a USD actuator prim."""
             return resolve_actuator_target_path(context["prim"])
 
+        def resolve_actuator_transmission_ids(_: str, context: dict[str, Any]) -> wp.vec2i:
+            """Preserve the optional reference site of a USD site transmission."""
+            prim = context["prim"]
+            rel = prim.GetRelationship("mjc:refSite")
+            reference_paths = rel.GetTargets() if rel else []
+            if not reference_paths:
+                return wp.vec2i(-1, -1)
+            if len(reference_paths) != 1:
+                raise ValueError(
+                    f"MjcActuator {prim.GetPath()} has unsupported number of reference sites: {len(reference_paths)}"
+                )
+            reference_path = str(reference_paths[0])
+            for i, label in enumerate(builder.shape_label):
+                if label == reference_path and (builder.shape_flags[i] & ShapeFlags.SITE):
+                    return wp.vec2i(-1, i)
+            raise ValueError(f"MjcActuator {prim.GetPath()} references unknown site '{reference_path}'")
+
         builder.add_custom_attribute(
             ModelBuilder.CustomAttribute(
                 name="actuator_trnid",
@@ -2693,6 +2694,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 default=wp.vec2i(-1, -1),
                 namespace="mujoco",
                 reference_value_transformer=_remap_actuator_trnid,
+                usd_attribute_name="*",
+                usd_value_transformer=resolve_actuator_transmission_ids,
             )
         )
 
