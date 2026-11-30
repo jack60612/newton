@@ -7,10 +7,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Literal
 
+import numpy as np
 import warp as wp
 
 from ..core import MAXVAL
 from .bvh import BVH_SHAPE_INACTIVE
+from .ray_opacity import RayOpacity, material_index, ray_intersect_mesh_cutout
 from .types import GeoType
 
 if TYPE_CHECKING:
@@ -926,10 +928,16 @@ def intersect_ray(
     ray_origins: wp.array[wp.vec3],
     ray_directions: wp.array[wp.vec3],
     ray_worlds: wp.array[wp.int32],
+    ray_enabled: wp.array[wp.bool] | None = None,
+    ray_count: wp.array[wp.int32] | None = None,
     enable_global_world: bool = True,
     out_dist: wp.array[float] | None = None,
     out_shape_id: wp.array[wp.int32] | None = None,
+    out_face_id: wp.array[wp.int32] | None = None,
     out_normal: wp.array[wp.vec3] | None = None,
+    out_truncated: wp.array[wp.int32] | None = None,
+    out_alpha_rejections: wp.array[wp.int32] | None = None,
+    max_alpha_rejections: int = 8,
     fast_math: bool = True,
     backend: Literal["warp", "optix"] = "warp",
 ):
@@ -949,7 +957,21 @@ def intersect_ray(
     which are accessible from every world. A ray whose world is ``-1`` is cast
     against the global world only.
 
-    ``out_dist``, ``out_shape_id`` and ``out_normal`` are optional outputs.
+    Mesh materials with a positive opacity threshold reject transparent texels.
+    The rejection budget applies across candidate shapes and worlds. A budget
+    or same-face retry exhaustion is a miss with ``out_truncated`` set to 1;
+    this output is required for a model with cutouts.
+
+    Warp has no minimum-distance mesh query. Continuation advances the local
+    origin along the ray by at least ``max(4 * ulp(M) / D, ulp(t))`` in ray
+    parameter units, where ``M`` is the maximum of 1 and the absolute local
+    origin and hit coordinates, and ``D`` is the largest absolute component
+    of the local direction. The next offset is rounded up by one parameter ULP.
+    Near re-hits of the last rejected face double the advance, without another
+    rejection, at most four times. Closer intersections can be skipped.
+
+    ``out_dist``, ``out_shape_id``, ``out_face_id``, ``out_normal`` and
+    ``out_alpha_rejections`` are optional outputs.
     Pass ``None`` to skip writing a channel.
 
     Args:
@@ -959,10 +981,19 @@ def intersect_ray(
             Values must be normalized and nonzero.
         ray_worlds: Per-ray world index, shape [ray_count]. Use ``-1`` for the
             global world.
+        ray_enabled: Optional per-ray mask; disabled rays return miss outputs.
+        ray_count: Optional single-element device array containing the number of leading rays to process.
+            Remaining rays are not read or written. The count must not exceed the input array length.
         enable_global_world: Whether to enable global world raycasting.
         out_dist: Optional output hit distances [m], shape [ray_count]. ``-1`` on miss.
         out_shape_id: Optional output hit shape indices, shape [ray_count]. ``-1`` on miss.
+        out_face_id: Optional triangle index for a mesh or convex mesh hit; -1 for other shapes and misses.
         out_normal: Optional output hit normals, shape [ray_count, 3].
+        out_truncated: Per-ray exhaustion status; required when the model contains cutouts.
+        out_alpha_rejections: Optional count of rejected triangles across visited shapes and worlds.
+            Near re-hits of the last rejected face are not counted again. BVH traversal order and
+            closest-hit pruning affect this count.
+        max_alpha_rejections: Maximum rejected candidates per ray.
         fast_math: Whether to compile the intersection kernel with fast math enabled.
         backend: ``"warp"`` traverses :attr:`~newton.Model.bvh_shapes`; ``"optix"``
             (experimental) traverses :attr:`~newton.Model.optix_shapes` and cannot be recorded
@@ -975,9 +1006,25 @@ def intersect_ray(
             :attr:`~newton.Model.optix_shapes` has not been built, or a CUDA graph is being captured.
     """
 
+    if (
+        isinstance(max_alpha_rejections, bool)
+        or not isinstance(max_alpha_rejections, (int, np.integer))
+        or not 0 <= max_alpha_rejections <= 0x7FFFFFFF
+    ):
+        raise ValueError("max_alpha_rejections must be a nonnegative int32")
     if backend not in ("warp", "optix"):
         raise ValueError(f"backend must be 'warp' or 'optix', got {backend!r}")
     if backend == "optix":
+        if any(getattr(source, "opacity_threshold", None) for source in model.shape_source) or any(
+            getattr(source, "opacity_threshold", None) for source in model._variant_shape_source
+        ):
+            raise ValueError("OptiX raycasting does not support opacity cutouts")
+        if ray_enabled is not None or ray_count is not None or out_face_id is not None:
+            raise ValueError("OptiX raycasting does not support ray masks, counts, or face IDs")
+        if out_truncated is not None:
+            out_truncated.zero_()
+        if out_alpha_rejections is not None:
+            out_alpha_rejections.zero_()
         try:
             from .optix import intersect_rays  # noqa: PLC0415
         except ImportError as exc:
@@ -997,13 +1044,68 @@ def intersect_ray(
         return
 
     if model.bvh_shape_enabled is not None and model.bvh_shape_count_enabled == 0:
+        if ray_count is not None:
+            write_dist_empty = out_dist is not None
+            write_shape_empty = out_shape_id is not None
+            write_face_empty = out_face_id is not None
+            write_normal_empty = out_normal is not None
+            write_truncated_empty = out_truncated is not None
+            write_rejections_empty = out_alpha_rejections is not None
+
+            @wp.kernel(enable_backward=False, module="unique")
+            def _empty_ray_kernel(
+                count: wp.array[wp.int32],
+                dist: wp.array[float],
+                shape: wp.array[wp.int32],
+                face: wp.array[wp.int32],
+                normal: wp.array[wp.vec3],
+                truncated: wp.array[wp.int32],
+                rejections: wp.array[wp.int32],
+            ):
+                i = wp.tid()
+                if i >= count[0]:
+                    return
+                if wp.static(write_dist_empty):
+                    dist[i] = -1.0
+                if wp.static(write_shape_empty):
+                    shape[i] = -1
+                if wp.static(write_face_empty):
+                    face[i] = -1
+                if wp.static(write_normal_empty):
+                    normal[i] = wp.vec3(0.0)
+                if wp.static(write_truncated_empty):
+                    truncated[i] = 0
+                if wp.static(write_rejections_empty):
+                    rejections[i] = 0
+
+            wp.launch(
+                _empty_ray_kernel,
+                dim=ray_origins.shape[0],
+                inputs=[
+                    ray_count,
+                    out_dist,
+                    out_shape_id,
+                    out_face_id,
+                    out_normal,
+                    out_truncated,
+                    out_alpha_rejections,
+                ],
+                device=model.device,
+            )
+            return
         # The shape BVH was built but no shape was selected, so every ray misses.
         if out_dist is not None:
             out_dist.fill_(-1.0)
         if out_shape_id is not None:
             out_shape_id.fill_(-1)
+        if out_face_id is not None:
+            out_face_id.fill_(-1)
         if out_normal is not None:
             out_normal.zero_()
+        if out_truncated is not None:
+            out_truncated.zero_()
+        if out_alpha_rejections is not None:
+            out_alpha_rejections.zero_()
         return
 
     if model.bvh_shapes is None:
@@ -1017,6 +1119,15 @@ def intersect_ray(
     write_dist = out_dist is not None
     write_shape_id = out_shape_id is not None
     write_normal = out_normal is not None
+    write_face_id = out_face_id is not None
+    write_truncated = out_truncated is not None
+    write_alpha_rejections = out_alpha_rejections is not None
+    has_ray_mask = ray_enabled is not None
+    has_ray_count = ray_count is not None
+    cutouts = model._ray_opacity
+    has_cutouts = cutouts is not None and cutouts.has_cutouts
+    if has_cutouts and out_truncated is None:
+        raise ValueError("out_truncated is required when the model contains opacity cutouts")
 
     @wp.kernel(enable_backward=False, module="unique", module_options={"fast_math": fast_math})
     def _intersect_ray_kernel(
@@ -1027,14 +1138,42 @@ def intersect_ray(
         shape_type: wp.array[int],
         shape_scale: wp.array[wp.vec3],
         shape_source_ptr: wp.array[wp.uint64],
+        shape_opacity: wp.array[wp.float32],
+        shape_material: wp.array[wp.int32],
+        variant_material: wp.array[wp.int32],
+        shape_variant: wp.array[wp.int32],
+        materials: wp.array[RayOpacity],
         ray_origin: wp.array[wp.vec3],
         ray_direction: wp.array[wp.vec3],
         ray_world: wp.array[wp.int32],
+        ray_enabled: wp.array[wp.bool],
+        ray_count: wp.array[wp.int32],
         out_dist: wp.array[float],
         out_shape_id: wp.array[wp.int32],
+        out_face_id: wp.array[wp.int32],
         out_normal: wp.array[wp.vec3],
+        out_truncated: wp.array[wp.int32],
+        out_alpha_rejections: wp.array[wp.int32],
     ):
         rayid = wp.tid()
+        if wp.static(has_ray_count):
+            if rayid >= ray_count[0]:
+                return
+        if wp.static(has_ray_mask):
+            if not ray_enabled[rayid]:
+                if wp.static(write_dist):
+                    out_dist[rayid] = -1.0
+                if wp.static(write_shape_id):
+                    out_shape_id[rayid] = -1
+                if wp.static(write_face_id):
+                    out_face_id[rayid] = -1
+                if wp.static(write_normal):
+                    out_normal[rayid] = wp.vec3(0.0)
+                if wp.static(write_truncated):
+                    out_truncated[rayid] = 0
+                if wp.static(write_alpha_rejections):
+                    out_alpha_rejections[rayid] = 0
+                return
 
         origin = ray_origin[rayid]
         direction = ray_direction[rayid]
@@ -1042,6 +1181,9 @@ def intersect_ray(
         min_dist = float(MAXVAL)
         min_shape_id = wp.int32(-1)
         min_normal = wp.vec3(0.0)
+        min_face_id = wp.int32(-1)
+        rejected = wp.int32(0)
+        truncated = wp.bool(False)
 
         # Pass 0 queries the ray's own world; pass 1 the global world shared by all.
         for i in range(wp.static(2 if enable_global_world else 1)):
@@ -1058,20 +1200,51 @@ def intersect_ray(
                 if bvh_shape_enabled[bvh_shape_id] != BVH_SHAPE_INACTIVE:
                     shape_id = wp.int32(bvh_shape_enabled[bvh_shape_id])
                     geom_type = shape_type[shape_id]
+                    hit_face_id = wp.int32(-1)
 
                     if geom_type == GeoType.MESH or geom_type == GeoType.CONVEX_MESH or geom_type == GeoType.HFIELD:
                         geom_to_world = shape_transform_world[shape_id]
                         ray_origin_local, ray_direction_local = map_ray_to_local(
                             geom_to_world, origin, direction, shape_scale[shape_id]
                         )
-                        hit_dist, hit_normal_local, _u, _v, _face = ray_intersect_mesh(
-                            ray_origin_local,
-                            ray_direction_local,
-                            shape_scale[shape_id],
-                            shape_source_ptr[shape_id],
-                            False,
-                            min_dist,
-                        )
+                        if wp.static(has_cutouts):
+                            material_id = material_index(shape_id, shape_material, variant_material, shape_variant)
+                            if material_id >= 0:
+                                hit_dist, hit_normal_local, _u, _v, hit_face_id, count, exhausted = (
+                                    ray_intersect_mesh_cutout(
+                                        ray_origin_local,
+                                        ray_direction_local,
+                                        shape_scale[shape_id],
+                                        shape_source_ptr[shape_id],
+                                        False,
+                                        min_dist,
+                                        materials[material_id],
+                                        shape_opacity[shape_id],
+                                        wp.int32(wp.static(max_alpha_rejections)) - rejected,
+                                    )
+                                )
+                                rejected += count
+                                if exhausted:
+                                    truncated = True
+                                    break
+                            else:
+                                hit_dist, hit_normal_local, _u, _v, hit_face_id = ray_intersect_mesh(
+                                    ray_origin_local,
+                                    ray_direction_local,
+                                    shape_scale[shape_id],
+                                    shape_source_ptr[shape_id],
+                                    False,
+                                    min_dist,
+                                )
+                        else:
+                            hit_dist, hit_normal_local, _u, _v, hit_face_id = ray_intersect_mesh(
+                                ray_origin_local,
+                                ray_direction_local,
+                                shape_scale[shape_id],
+                                shape_source_ptr[shape_id],
+                                False,
+                                min_dist,
+                            )
                         hit_normal = wp.vec3(0.0)
                         if hit_dist >= 0.0:
                             hit_normal = wp.normalize(wp.transform_vector(geom_to_world, hit_normal_local))
@@ -1087,14 +1260,31 @@ def intersect_ray(
                     if hit_dist >= 0.0 and hit_dist < min_dist:
                         min_dist = hit_dist
                         min_shape_id = shape_id
+                        if geom_type == GeoType.MESH or geom_type == GeoType.CONVEX_MESH:
+                            min_face_id = hit_face_id
+                        else:
+                            min_face_id = -1
                         min_normal = hit_normal
+            if truncated:
+                break
+
+        if truncated:
+            min_shape_id = -1
+            min_face_id = -1
+            min_normal = wp.vec3(0.0)
 
         if wp.static(write_dist):
             out_dist[rayid] = wp.where(min_shape_id < 0, -1.0, min_dist)
         if wp.static(write_shape_id):
             out_shape_id[rayid] = min_shape_id
+        if wp.static(write_face_id):
+            out_face_id[rayid] = min_face_id
         if wp.static(write_normal):
             out_normal[rayid] = min_normal
+        if wp.static(write_truncated):
+            out_truncated[rayid] = wp.int32(truncated)
+        if wp.static(write_alpha_rejections):
+            out_alpha_rejections[rayid] = rejected
 
     wp.launch(
         kernel=_intersect_ray_kernel,
@@ -1107,14 +1297,25 @@ def intersect_ray(
             model.shape_type,
             model.shape_scale,
             model.shape_source_ptr,
+            model.shape_opacity,
+            cutouts.shapes if has_cutouts else None,
+            cutouts.variants if has_cutouts else None,
+            model._shape_variant_shape,
+            cutouts.materials if has_cutouts else None,
             ray_origins,
             ray_directions,
             ray_worlds,
+            ray_enabled,
+            ray_count,
         ],
         outputs=[
             out_dist,
             out_shape_id,
+            out_face_id,
             out_normal,
+            out_truncated,
+            out_alpha_rejections,
         ],
         device=model.device,
+        block_dim=32,
     )
