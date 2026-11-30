@@ -69,6 +69,23 @@ the joint with the rigid body as ``physics:body1`` to avoid this. A swapped sphe
 inverse of the authored joint rotation. This does not change its motion, because
 Newton imports no limits or drives for spherical joints.
 
+MuJoCo body equality frames
+---------------------------
+
+CONNECT and WELD constraints with world, standalone zero-mass, or standalone
+world-fixed endpoints remain native equalities even when conversion is enabled.
+World-fixed hardware remains static regardless of collider-derived mass.
+CONNECT constraints with independently authored second anchors also remain native,
+because a loop joint would force those anchors together.
+
+Static transformable endpoints and sites without rigid-body ancestors resolve
+to world using their composed affine transform and the incoming import transform.
+Missing, non-transformable, and filtered rigid-body targets remain unresolved.
+WELD frame rotations use USD's scale/shear removal; translations retain affine
+scale. Static sites are imported when ``load_sites`` is enabled, independently
+of visual-loading flags. Multiple world-facing articulation branches retain
+their import placement; mobility overrides apply only to the first root.
+
 Particle Simulation Geometry
 ----------------------------
 
