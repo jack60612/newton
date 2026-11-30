@@ -322,6 +322,94 @@ def _layered_mesh(levels):
     )
 
 
+def test_cutout_shared_reordered_indices(test: TestRayOpacity, device: str):
+    source = _layered_mesh([(0.0, False), (-0.1, True)])
+    order = np.array([2, 0, 3, 1, 6, 4, 7, 5], dtype=np.int32)
+    inverse = np.argsort(order)
+    mesh = newton.Mesh(
+        source.vertices[order],
+        inverse[source.indices],
+        uvs=source.uvs[order],
+        opacity_texture=_rgba_mask(),
+        opacity_threshold=0.5,
+        double_sided=True,
+        compute_inertia=False,
+    )
+    builder = newton.ModelBuilder()
+    builder.add_shape_mesh(-1, mesh=mesh)
+    model = builder.finalize(device=device)
+    distance = wp.empty(1, dtype=wp.float32, device=device)
+    face = wp.empty(1, dtype=wp.int32, device=device)
+    rejected = wp.empty(1, dtype=wp.int32, device=device)
+    truncated = wp.empty(1, dtype=wp.int32, device=device)
+    newton.intersect_ray(
+        model,
+        ray_origins=wp.array([[0.1, 0.0, 0.5]], dtype=wp.vec3f, device=device),
+        ray_directions=wp.array([[0.0, 0.0, -1.0]], dtype=wp.vec3f, device=device),
+        ray_worlds=wp.array([0], dtype=wp.int32, device=device),
+        out_dist=distance,
+        out_face_id=face,
+        out_alpha_rejections=rejected,
+        out_truncated=truncated,
+        max_alpha_rejections=1,
+    )
+    np.testing.assert_allclose(distance.numpy(), [0.6], atol=1.0e-6)
+    np.testing.assert_array_equal(face.numpy(), [2])
+    np.testing.assert_array_equal(rejected.numpy(), [1])
+    np.testing.assert_array_equal(truncated.numpy(), [0])
+
+
+def test_near_and_cross_shape_cutout_order(test: TestRayOpacity, device: str):
+    for same_mesh in (False, True):
+        for gap in (0.0, 2.0**-22):
+            for transparent_first in (False, True):
+                builder = newton.ModelBuilder()
+                if same_mesh:
+                    layers = [(0.0, False), (-gap, True)]
+                    if not transparent_first:
+                        layers.reverse()
+                    builder.add_shape_mesh(-1, mesh=_layered_mesh(layers))
+                else:
+                    meshes = [_layered_mesh([(0.0, False)]), _quad(-gap)]
+                    if not transparent_first:
+                        meshes.reverse()
+                    for mesh in meshes:
+                        builder.add_shape_mesh(-1, mesh=mesh)
+                model = builder.finalize(device=device)
+                origin = wp.array([[0.1, 0.0, 0.5]], dtype=wp.vec3f, device=device)
+                direction = wp.array([[0.0, 0.0, -1.0]], dtype=wp.vec3f, device=device)
+                worlds = wp.array([0], dtype=wp.int32, device=device)
+                dist = wp.empty(1, dtype=wp.float32, device=device)
+                truncated = wp.empty(1, dtype=wp.int32, device=device)
+                rejected = wp.empty(1, dtype=wp.int32, device=device)
+                budget = int(gap > 0.0)
+                newton.intersect_ray(
+                    model,
+                    ray_origins=origin,
+                    ray_directions=direction,
+                    ray_worlds=worlds,
+                    out_dist=dist,
+                    out_truncated=truncated,
+                    out_alpha_rejections=rejected,
+                    max_alpha_rejections=budget,
+                )
+                np.testing.assert_array_equal(truncated.numpy(), [0])
+                np.testing.assert_array_equal(rejected.numpy(), [budget])
+                np.testing.assert_allclose(dist.numpy(), [0.5 + gap], rtol=0.0, atol=1.0e-8)
+                camera = SensorCamera(model)
+                rays = wp.array([[[[[0.1, 0.0, 0.5], [0.0, 0.0, -1.0]]]]], dtype=wp.vec3f, device=device)
+                depth = camera.allocate_image_depth(1, 1, 1)
+                camera.update(
+                    model.state(),
+                    _transforms(1, device),
+                    rays,
+                    depth_image=depth,
+                    render_config=SensorCamera.RenderConfig(max_alpha_rejections=budget),
+                )
+                np.testing.assert_array_equal(camera.alpha_truncated_image.numpy(), [[[0]]])
+                np.testing.assert_allclose(depth.numpy(), [[[0.5 + gap]]], rtol=0.0, atol=1.0e-8)
+
+
 def test_alpha_budget_fails_closed_and_reports_each_ray(test: TestRayOpacity, device: str):
     builder = newton.ModelBuilder()
     shape = builder.add_shape_mesh(-1, mesh=_layered_mesh([(0, False), (-0.1, False), (-0.2, True)]))
@@ -653,15 +741,8 @@ def test_alpha_continuation_rejects_rounded_self_hit_once(test: TestRayOpacity, 
                 test.assertEqual(int(shape_image.numpy()[0, 0, 0]), shape)
 
 
-def test_alpha_same_face_retry_budget_fails_closed_for_raycast_and_camera(test: TestRayOpacity, device: str):
-    """Require real same-face retry exhaustion to fail closed in raycast and camera paths."""
-    # A grazing hit can round its continuation origin back onto the same
-    # transparent face. Fused arithmetic and ray/triangle rounding differ by
-    # device, so select a reproducing ray on the device under test from a
-    # deterministic family of real near-coplanar rays. The mesh has one
-    # transparent quad and the alpha budget is eight: truncation after exactly
-    # one rejection therefore exercises the same-face retry bound, not the
-    # rejection-count bound.
+def test_grazing_transparent_face_does_not_truncate(test: TestRayOpacity, device: str):
+    """Grazing transparent hits are counted once without continuation retries."""
     rng = np.random.default_rng(20261119)
     count = 8192
     directions_np = np.zeros((count, 3), dtype=np.float32)
@@ -696,8 +777,9 @@ def test_alpha_same_face_retry_budget_fails_closed_for_raycast_and_camera(test: 
     )
     rejected = rejections.numpy()
     truncated_np = truncated.numpy()
-    candidates = np.flatnonzero((rejected == 1) & (truncated_np == 1))
-    test.assertGreater(len(candidates), 0, f"No grazing ray exhausted the same-face retry bound on {device}")
+    np.testing.assert_array_equal(truncated_np, np.zeros(count, dtype=np.int32))
+    candidates = np.flatnonzero(rejected == 1)
+    test.assertGreater(len(candidates), 0, f"No grazing ray hit the transparent face on {device}")
     np.testing.assert_array_equal(dist.numpy()[candidates], np.full(len(candidates), -1.0, dtype=np.float32))
     np.testing.assert_array_equal(ids.numpy()[candidates], np.full(len(candidates), -1, dtype=np.int32))
     selected = int(candidates[0])
@@ -727,7 +809,7 @@ def test_alpha_same_face_retry_budget_fails_closed_for_raycast_and_camera(test: 
                 alpha_truncated_image=status,
                 render_config=SensorCamera.RenderConfig(max_alpha_rejections=8),
             )
-            np.testing.assert_array_equal(status.numpy(), [[[1]]])
+            np.testing.assert_array_equal(status.numpy(), [[[0]]])
             np.testing.assert_array_equal(depth.numpy(), [[[-3.0]]])
             if full_output:
                 np.testing.assert_array_equal(shape_image.numpy(), [[[12345]]])
@@ -956,6 +1038,12 @@ add_function_test(
 )
 add_function_test(TestRayOpacity, "test_next_float_adjacent_values", test_next_float_adjacent_values, devices=devices)
 add_function_test(
+    TestRayOpacity, "test_near_and_cross_shape_cutout_order", test_near_and_cross_shape_cutout_order, devices=devices
+)
+add_function_test(
+    TestRayOpacity, "test_cutout_shared_reordered_indices", test_cutout_shared_reordered_indices, devices=devices
+)
+add_function_test(
     TestRayOpacity, "test_raycast_camera_and_cloned_worlds", test_raycast_camera_and_cloned_worlds, devices=devices
 )
 add_function_test(
@@ -996,8 +1084,8 @@ add_function_test(
 )
 add_function_test(
     TestRayOpacity,
-    "test_alpha_same_face_retry_budget_fails_closed_for_raycast_and_camera",
-    test_alpha_same_face_retry_budget_fails_closed_for_raycast_and_camera,
+    "test_grazing_transparent_face_does_not_truncate",
+    test_grazing_transparent_face_does_not_truncate,
     devices=devices,
 )
 add_function_test(

@@ -12,7 +12,7 @@ import warp as wp
 
 from ..core import MAXVAL
 from .bvh import BVH_SHAPE_INACTIVE
-from .ray_opacity import RayOpacity, material_index, ray_intersect_mesh_cutout
+from .ray_opacity import RayOpacity, count_mesh_cutout_rejections, material_index, ray_intersect_mesh_cutout
 from .types import GeoType
 
 if TYPE_CHECKING:
@@ -958,17 +958,10 @@ def intersect_ray(
     against the global world only.
 
     Mesh materials with a positive opacity threshold reject transparent texels.
-    The rejection budget applies across candidate shapes and worlds. A budget
-    or same-face retry exhaustion is a miss with ``out_truncated`` set to 1;
-    this output is required for a model with cutouts.
-
-    Warp has no minimum-distance mesh query. Continuation advances the local
-    origin along the ray by at least ``max(4 * ulp(M) / D, ulp(t))`` in ray
-    parameter units, where ``M`` is the maximum of 1 and the absolute local
-    origin and hit coordinates, and ``D`` is the largest absolute component
-    of the local direction. The next offset is rounded up by one parameter ULP.
-    Near re-hits of the last rejected face double the advance, without another
-    rejection, at most four times. Closer intersections can be skipped.
+    Rejected triangles strictly closer than the nearest accepted hit consume the
+    shared per-ray budget; accepted hits win exact distance ties. Budget
+    exhaustion is a miss with ``out_truncated`` set to 1, and this output is
+    required for a model with cutouts.
 
     ``out_dist``, ``out_shape_id``, ``out_face_id``, ``out_normal`` and
     ``out_alpha_rejections`` are optional outputs.
@@ -990,9 +983,8 @@ def intersect_ray(
         out_face_id: Optional triangle index for a mesh or convex mesh hit; -1 for other shapes and misses.
         out_normal: Optional output hit normals, shape [ray_count, 3].
         out_truncated: Per-ray exhaustion status; required when the model contains cutouts.
-        out_alpha_rejections: Optional count of rejected triangles across visited shapes and worlds.
-            Near re-hits of the last rejected face are not counted again. BVH traversal order and
-            closest-hit pruning affect this count.
+        out_alpha_rejections: Optional count of rejected triangles strictly before the nearest hit,
+            capped at ``max_alpha_rejections`` if traversal exhausts the budget.
         max_alpha_rejections: Maximum rejected candidates per ray.
         fast_math: Whether to compile the intersection kernel with fast math enabled.
         backend: ``"warp"`` traverses :attr:`~newton.Model.bvh_shapes`; ``"optix"``
@@ -1210,23 +1202,17 @@ def intersect_ray(
                         if wp.static(has_cutouts):
                             material_id = material_index(shape_id, shape_material, variant_material, shape_variant)
                             if material_id >= 0:
-                                hit_dist, hit_normal_local, _u, _v, hit_face_id, count, exhausted = (
-                                    ray_intersect_mesh_cutout(
-                                        ray_origin_local,
-                                        ray_direction_local,
-                                        shape_scale[shape_id],
-                                        shape_source_ptr[shape_id],
-                                        False,
-                                        min_dist,
-                                        materials[material_id],
-                                        shape_opacity[shape_id],
-                                        wp.int32(wp.static(max_alpha_rejections)) - rejected,
-                                    )
+                                hit_dist, hit_normal_local, _u, _v, hit_face_id = ray_intersect_mesh_cutout(
+                                    ray_origin_local,
+                                    ray_direction_local,
+                                    shape_scale[shape_id],
+                                    shape_source_ptr[shape_id],
+                                    False,
+                                    min_dist,
+                                    materials[material_id],
+                                    shape_opacity[shape_id],
                                 )
-                                rejected += count
-                                if exhausted:
-                                    truncated = True
-                                    break
+                                # Count only after the nearest hit is known across all shapes.
                             else:
                                 hit_dist, hit_normal_local, _u, _v, hit_face_id = ray_intersect_mesh(
                                     ray_origin_local,
@@ -1265,8 +1251,37 @@ def intersect_ray(
                         else:
                             min_face_id = -1
                         min_normal = hit_normal
-            if truncated:
-                break
+        if wp.static(has_cutouts):
+            for i in range(wp.static(2 if enable_global_world else 1)):
+                groupid = ray_world[rayid] if i == 0 else bvh_shapes_group_roots.shape[0] - 1
+                bvh_root = bvh_shapes_group_roots[groupid]
+                if bvh_root < 0:
+                    continue
+                query = wp.bvh_query_ray(bvh_id, origin, direction, bvh_root)
+                bvh_shape_id = wp.int32(0)
+                while wp.bvh_query_next(query, bvh_shape_id, min_dist):
+                    if bvh_shape_enabled[bvh_shape_id] != BVH_SHAPE_INACTIVE:
+                        shape_id = wp.int32(bvh_shape_enabled[bvh_shape_id])
+                        material_id = material_index(shape_id, shape_material, variant_material, shape_variant)
+                        if material_id >= 0:
+                            local_origin, local_direction = map_ray_to_local(
+                                shape_transform_world[shape_id], origin, direction, shape_scale[shape_id]
+                            )
+                            rejected += count_mesh_cutout_rejections(
+                                local_origin,
+                                local_direction,
+                                shape_source_ptr[shape_id],
+                                False,
+                                min_dist,
+                                materials[material_id],
+                                shape_opacity[shape_id],
+                            )
+                            if rejected > wp.static(max_alpha_rejections):
+                                rejected = wp.static(max_alpha_rejections)
+                                truncated = True
+                                break
+                if truncated:
+                    break
 
         if truncated:
             min_shape_id = -1
