@@ -9,7 +9,12 @@ import warp as wp
 
 from ..geometry import Gaussian, GeoType, raycast
 from ..geometry.bvh import BVH_SHAPE_INACTIVE
-from ..geometry.ray_opacity import RayOpacityView, make_mesh_cutout_intersection, material_index
+from ..geometry.ray_opacity import (
+    RayOpacityView,
+    count_mesh_cutout_rejections,
+    make_mesh_cutout_intersection,
+    material_index,
+)
 from . import gaussians, render_optix
 from .types import MeshData, RenderConfig, RenderState
 
@@ -102,12 +107,60 @@ def get_group_roots(group_roots: wp.array[wp.int32], world_index: wp.int32, want
     return group_roots[world_index]
 
 
+def create_count_cutout_rejections(config: RenderConfig, *, shadow: bool) -> wp.Function:
+    @wp.func
+    def count(
+        bvh_shapes_id: wp.uint64,
+        group_roots: wp.array[wp.int32],
+        world_index: wp.int32,
+        shape_enabled: wp.array[wp.uint32],
+        shape_sizes: wp.array[wp.vec3f],
+        shape_transforms: wp.array[wp.transformf],
+        shape_source_ptr: wp.array[wp.uint64],
+        opacity: RayOpacityView,
+        origin: wp.vec3f,
+        direction: wp.vec3f,
+        max_dist: wp.float32,
+    ) -> wp.int32:
+        rejected = wp.int32(0)
+        for i in range(int(wp.static(2 if config.enable_global_world else 1))):
+            root = get_group_roots(group_roots, world_index, i)
+            if root < 0:
+                continue
+            query = wp.bvh_query_ray(bvh_shapes_id, origin, direction, root)
+            leaf = wp.int32(0)
+            while wp.bvh_query_next(query, leaf, max_dist):
+                si = shape_enabled[leaf]
+                if si != BVH_SHAPE_INACTIVE:
+                    material_id = material_index(wp.int32(si), opacity.shapes, opacity.variants, opacity.shape_variant)
+                    if material_id >= 0:
+                        local_origin, local_direction = raycast.map_ray_to_local(
+                            shape_transforms[si], origin, direction, shape_sizes[si]
+                        )
+                        material = opacity.materials[material_id]
+                        rejected += count_mesh_cutout_rejections(
+                            local_origin,
+                            local_direction,
+                            shape_source_ptr[si],
+                            wp.static(not shadow and config.enable_backface_culling) and material.double_sided == 0,
+                            max_dist,
+                            material,
+                            opacity.shape_opacity[si],
+                        )
+                        if rejected > wp.static(int(config.max_alpha_rejections)):
+                            return rejected
+        return rejected
+
+    return count
+
+
 def create_closest_hit_function(
     config: RenderConfig, state: RenderState, with_normal: bool = True, optix: OptixShapes | None = None
 ) -> wp.Function:
     """Closest hit of a camera ray; without ``with_normal``, only the distance, shape and face are found."""
     shade_gaussians = gaussians.create_shade_function(config, state)
     cutout_intersection = make_mesh_cutout_intersection(with_normal)
+    count_cutouts = create_count_cutout_rejections(config, shadow=False)
 
     @wp.func
     def closest_hit_shape(
@@ -166,23 +219,17 @@ def create_closest_hit_function(
                                     shape_transforms[si], ray_origin_world, ray_dir_world, shape_sizes[si]
                                 )
                                 material = opacity.materials[cutout_id]
-                                hit_distance, normal_local, hit_u, hit_v, hit_face_id, rejected, truncated = (
-                                    cutout_intersection(
-                                        ray_origin_local,
-                                        ray_direction_local,
-                                        shape_sizes[si],
-                                        shape_source_ptr[si],
-                                        wp.static(config.enable_backface_culling) and material.double_sided == 0,
-                                        closest_hit.distance,
-                                        material,
-                                        opacity.shape_opacity[si],
-                                        wp.static(int(config.max_alpha_rejections)) - closest_hit.alpha_rejections,
-                                    )
+                                hit_distance, normal_local, hit_u, hit_v, hit_face_id = cutout_intersection(
+                                    ray_origin_local,
+                                    ray_direction_local,
+                                    shape_sizes[si],
+                                    shape_source_ptr[si],
+                                    wp.static(config.enable_backface_culling) and material.double_sided == 0,
+                                    closest_hit.distance,
+                                    material,
+                                    opacity.shape_opacity[si],
                                 )
-                                closest_hit.alpha_rejections += rejected
-                                if truncated:
-                                    closest_hit.alpha_truncated = True
-                                    return closest_hit
+                                # Rejections are counted after finding the scene-wide closest hit.
                                 if wp.static(with_normal):
                                     if hit_distance >= 0.0:
                                         hit_normal = _mesh_hit_normal(
@@ -449,6 +496,21 @@ def create_closest_hit_function(
                 ray_origin_world,
                 ray_dir_world,
             )
+        if wp.static(state.has_cutouts and optix is None) and bvh_shapes_size:
+            closest_hit.alpha_rejections = count_cutouts(
+                bvh_shapes_id,
+                bvh_shapes_group_roots,
+                world_index,
+                shape_enabled,
+                shape_sizes,
+                shape_transforms,
+                shape_source_ptr,
+                opacity,
+                ray_origin_world,
+                ray_dir_world,
+                closest_hit.distance,
+            )
+            closest_hit.alpha_truncated = closest_hit.alpha_rejections > wp.static(int(config.max_alpha_rejections))
 
         return closest_hit
 
@@ -460,6 +522,7 @@ def create_first_hit_function(
 ) -> wp.Function:
 
     cutout_intersection = make_mesh_cutout_intersection(False)
+    count_cutouts = create_count_cutout_rejections(config, shadow=True)
 
     @wp.func
     def first_hit_shape(
@@ -477,7 +540,7 @@ def create_first_hit_function(
         ray_dir_world: wp.vec3f,
         max_dist: wp.float32,
     ) -> tuple[wp.bool, wp.bool]:
-        rejected_total = wp.int32(0)
+        best = max_dist
         if bvh_shapes_size:
             for i in range(int(wp.static(2 if config.enable_global_world else 1))):
                 group_root = get_group_roots(bvh_shapes_group_roots, world_index, i)
@@ -487,7 +550,7 @@ def create_first_hit_function(
                 query = wp.bvh_query_ray(bvh_shapes_id, ray_origin_world, ray_dir_world, group_root)
                 shape_index = wp.int32(0)
 
-                while wp.bvh_query_next(query, shape_index, max_dist):
+                while wp.bvh_query_next(query, shape_index, best):
                     si = shape_enabled[shape_index]
                     if si != BVH_SHAPE_INACTIVE:
                         hit_dist = wp.float32(-1)
@@ -505,27 +568,33 @@ def create_first_hit_function(
                                     wp.int32(si), opacity.shapes, opacity.variants, opacity.shape_variant
                                 )
                             if cutout_id >= 0:
-                                hit_dist, _normal, _u, _v, _face, rejected, truncated = cutout_intersection(
+                                hit_dist, _normal, _u, _v, _face = cutout_intersection(
                                     ray_origin_local,
                                     ray_direction_local,
                                     shape_sizes[si],
                                     shape_source_ptr[si],
                                     False,
-                                    max_dist,
+                                    best,
                                     opacity.materials[cutout_id],
                                     opacity.shape_opacity[si],
-                                    wp.static(int(config.max_alpha_rejections)) - rejected_total,
                                 )
-                                rejected_total += rejected
-                                if truncated:
-                                    return False, True
                             else:
-                                hit_dist = raycast.ray_intersect_mesh_anyhit(
-                                    ray_origin_local,
-                                    ray_direction_local,
-                                    shape_source_ptr[si],
-                                    max_dist,
-                                )
+                                if wp.static(state.has_cutouts):
+                                    hit_dist, _normal, _u, _v, _face = raycast.ray_intersect_mesh_no_normal(
+                                        ray_origin_local,
+                                        ray_direction_local,
+                                        shape_sizes[si],
+                                        shape_source_ptr[si],
+                                        False,
+                                        best,
+                                    )
+                                else:
+                                    hit_dist = raycast.ray_intersect_mesh_anyhit(
+                                        ray_origin_local,
+                                        ray_direction_local,
+                                        shape_source_ptr[si],
+                                        best,
+                                    )
                         else:
                             hit_dist, _normal = raycast.ray_intersect_shape_no_normal(
                                 shape_transforms[si],
@@ -535,10 +604,28 @@ def create_first_hit_function(
                                 ray_dir_world,
                                 wp.static(config.enable_backface_culling),
                             )
-                        if hit_dist > -1 and hit_dist < max_dist:
-                            return True, False
-
-        return False, False
+                        if hit_dist > -1 and hit_dist < best:
+                            if wp.static(not state.has_cutouts):
+                                return True, False
+                            best = hit_dist
+        if wp.static(state.has_cutouts):
+            if bvh_shapes_size:
+                rejected = count_cutouts(
+                    bvh_shapes_id,
+                    bvh_shapes_group_roots,
+                    world_index,
+                    shape_enabled,
+                    shape_sizes,
+                    shape_transforms,
+                    shape_source_ptr,
+                    opacity,
+                    ray_origin_world,
+                    ray_dir_world,
+                    best,
+                )
+                if rejected > wp.static(int(config.max_alpha_rejections)):
+                    return False, True
+        return best < max_dist, False
 
     @wp.func
     def first_hit_particles(
@@ -552,7 +639,8 @@ def create_first_hit_function(
         ray_origin_world: wp.vec3f,
         ray_dir_world: wp.vec3f,
         max_dist: wp.float32,
-    ) -> wp.bool:
+    ) -> wp.float32:
+        best = max_dist
         if bvh_particles_size:
             for i in range(int(wp.static(2 if config.enable_global_world else 1))):
                 group_root = get_group_roots(bvh_particles_group_roots, world_index, i)
@@ -562,7 +650,7 @@ def create_first_hit_function(
                 query = wp.bvh_query_ray(bvh_particles_id, ray_origin_world, ray_dir_world, group_root)
                 si = wp.int32(0)
 
-                while wp.bvh_query_next(query, si, max_dist):
+                while wp.bvh_query_next(query, si, best):
                     if topology_particle_mask[si]:
                         continue
 
@@ -573,10 +661,9 @@ def create_first_hit_function(
                         particles_radius[si],
                     )
 
-                    if hit_dist > -1.0 and hit_dist < max_dist:
-                        return True
-
-        return False
+                    if hit_dist > -1.0 and hit_dist < best:
+                        best = hit_dist
+        return best
 
     @wp.func
     def first_hit_triangle_mesh(
@@ -586,25 +673,27 @@ def create_first_hit_function(
         ray_origin_world: wp.vec3f,
         ray_dir_world: wp.vec3f,
         max_dist: wp.float32,
-    ) -> wp.bool:
+    ) -> wp.float32:
+        best = max_dist
         if triangle_mesh_id:
-            # Triangle mesh is in world space; its local frame is the world frame (see
-            # closest_hit_triangle_mesh). Shadow rays only need any hit within ``max_dist``.
+            # Triangle mesh is in world space.
             for i in range(int(wp.static(2 if config.enable_global_world else 1))):
                 group_root = get_group_roots(triangle_mesh_group_roots, world_index, i)
                 if group_root < 0:
                     continue
 
-                hit_dist = raycast.ray_intersect_mesh_anyhit(
+                hit_dist, _normal, _u, _v, _face = raycast.ray_intersect_mesh_no_normal(
                     ray_origin_world,
                     ray_dir_world,
+                    wp.vec3f(1.0),
                     triangle_mesh_id,
-                    max_dist,
+                    False,
+                    best,
                     group_root,
                 )
-                if hit_dist >= 0.0:
-                    return True
-        return False
+                if hit_dist >= 0.0 and hit_dist < best:
+                    best = hit_dist
+        return best
 
     if optix is not None:
         first_hit_shape = render_optix.create_first_hit(config, state, optix)
@@ -633,10 +722,22 @@ def create_first_hit_function(
         ray_dir_world: wp.vec3f,
         max_distance: wp.float32,
     ) -> tuple[wp.bool, wp.bool]:
-        if first_hit_triangle_mesh(
+        best = first_hit_triangle_mesh(
             triangle_mesh_id, triangle_mesh_group_roots, world_index, ray_origin_world, ray_dir_world, max_distance
-        ):
-            return True, False
+        )
+        if wp.static(config.enable_particles) and wp.static(state.has_particles):
+            best = first_hit_particles(
+                bvh_particles_size,
+                bvh_particles_id,
+                bvh_particles_group_roots,
+                world_index,
+                particles_position,
+                particles_radius,
+                topology_particle_mask,
+                ray_origin_world,
+                ray_dir_world,
+                best,
+            )
 
         hit, truncated = first_hit_shape(
             bvh_shapes_size,
@@ -651,28 +752,10 @@ def create_first_hit_function(
             opacity,
             ray_origin_world,
             ray_dir_world,
-            max_distance,
+            best,
         )
         if truncated:
             return False, True
-        if hit:
-            return True, False
-
-        if wp.static(config.enable_particles) and wp.static(state.has_particles):
-            if first_hit_particles(
-                bvh_particles_size,
-                bvh_particles_id,
-                bvh_particles_group_roots,
-                world_index,
-                particles_position,
-                particles_radius,
-                topology_particle_mask,
-                ray_origin_world,
-                ray_dir_world,
-                max_distance,
-            ):
-                return True, False
-
-        return False, False
+        return hit or best < max_distance, False
 
     return first_hit

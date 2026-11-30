@@ -22,8 +22,6 @@ from .types import GeoType, Mesh
 if TYPE_CHECKING:
     from ..sim.model import Model
 
-_MAX_SAME_FACE_RETRIES = 4
-
 
 @wp.struct
 class RayOpacity:
@@ -220,19 +218,38 @@ return wp::vec4(-1.0f, 0.0f, 0.0f, 0.0f);
 def _intersect_triangle(origin: wp.vec3f, direction: wp.vec3f, a: wp.vec3f, b: wp.vec3f, c: wp.vec3f) -> wp.vec4f: ...
 
 
-def make_mesh_cutout_intersection(compute_normal: bool):
-    """Build a closest opaque triangle query using Warp's native mesh raycast.
+@wp.func
+def count_mesh_cutout_rejections(
+    origin: wp.vec3f,
+    direction: wp.vec3f,
+    mesh_id: wp.uint64,
+    cull_backfaces: wp.bool,
+    max_t: wp.float32,
+    material: RayOpacity,
+    scalar_opacity: wp.float32,
+) -> wp.int32:
+    if mesh_id == wp.uint64(0) or max_t <= 0.0:
+        return 0
+    end = origin + direction * max_t
+    query = wp.mesh_query_aabb(mesh_id, wp.min(origin, end), wp.max(origin, end))
+    face = wp.int32(0)
+    rejected = wp.int32(0)
+    while wp.mesh_query_next(query, face):
+        a = wp.mesh_get_point(mesh_id, 3 * face)
+        b = wp.mesh_get_point(mesh_id, 3 * face + 1)
+        c = wp.mesh_get_point(mesh_id, 3 * face + 2)
+        hit = _intersect_triangle(origin, direction, a, b, c)
+        if hit[0] >= 0.0 and hit[0] < max_t:
+            normal = wp.cross(b - a, c - a)
+            if (cull_backfaces and wp.dot(direction, normal) >= 0.0) or not accepts_hit(
+                material, scalar_opacity, mesh_id, face, hit[1], hit[2]
+            ):
+                rejected += 1
+    return rejected
 
-    A bounded number of rejected triangles may be traversed. Warp's mesh
-    query has no minimum-distance parameter, so continuation advances the
-    query origin in local position space. The advance is at least four ULPs
-    of the largest local origin or hit coordinate, converted to ray-parameter
-    units using the largest direction component and rounded upward in the ray
-    parameter. A near re-hit of the same face doubles the advance without
-    spending the rejection budget, up to four times per rejected face.
-    Exhausting either bound is reported to the caller rather than treated as a
-    miss. Intersections within an advance are ambiguous and can be skipped.
-    """
+
+def make_mesh_cutout_intersection(compute_normal: bool):
+    """Find the nearest accepted face without advancing past nearby triangles."""
 
     @wp.func
     def intersect(
@@ -244,95 +261,43 @@ def make_mesh_cutout_intersection(compute_normal: bool):
         max_t: wp.float32,
         material: RayOpacity,
         scalar_opacity: wp.float32,
-        max_rejections: wp.int32,
-    ) -> tuple[wp.float32, wp.vec3f, wp.float32, wp.float32, wp.int32, wp.int32, wp.bool]:
-        if mesh_id == wp.uint64(0):
-            return -1.0, wp.vec3f(0.0), 0.0, 0.0, -1, 0, False
-        rejected = wp.int32(0)
-        last_rejected_face = wp.int32(-1)
-        last_advance = wp.float32(0.0)
-        same_face_retries = wp.int32(0)
-        offset = wp.float32(0.0)
-        query_origin = origin
-        direction_max = wp.float32(0.0)
-        origin_max = wp.float32(0.0)
-        while offset < max_t:
-            result = wp.mesh_query_ray(mesh_id, query_origin, direction, max_t - offset)
-            if not result.result:
-                break
-            hit_t = offset + result.t
-            same_face_retry = result.face == last_rejected_face and result.t <= last_advance
-            if same_face_retry:
-                if same_face_retries >= wp.static(_MAX_SAME_FACE_RETRIES):
-                    return -1.0, wp.vec3f(0.0), 0.0, 0.0, -1, rejected, True
-                same_face_retries += 1
-            if not same_face_retry:
-                if (not cull_backfaces or wp.dot(direction, result.normal) < 0.0) and accepts_hit(
-                    material, scalar_opacity, mesh_id, result.face, result.u, result.v
+    ) -> tuple[wp.float32, wp.vec3f, wp.float32, wp.float32, wp.int32]:
+        if mesh_id == wp.uint64(0) or max_t <= 0.0:
+            return -1.0, wp.vec3f(0.0), 0.0, 0.0, -1
+        end = origin + direction * max_t
+        query = wp.mesh_query_aabb(mesh_id, wp.min(origin, end), wp.max(origin, end))
+        face = wp.int32(0)
+        best = max_t
+        best_face = wp.int32(-1)
+        best_u = wp.float32(0.0)
+        best_v = wp.float32(0.0)
+        best_normal = wp.vec3f(0.0)
+        while wp.mesh_query_next(query, face):
+            a = wp.mesh_get_point(mesh_id, 3 * face)
+            b = wp.mesh_get_point(mesh_id, 3 * face + 1)
+            c = wp.mesh_get_point(mesh_id, 3 * face + 2)
+            hit = _intersect_triangle(origin, direction, a, b, c)
+            if hit[0] >= 0.0 and hit[0] < best:
+                normal = wp.cross(b - a, c - a)
+                if (not cull_backfaces or wp.dot(direction, normal) < 0.0) and accepts_hit(
+                    material, scalar_opacity, mesh_id, face, hit[1], hit[2]
                 ):
-                    normal = wp.vec3f(0.0)
+                    best = hit[0]
+                    best_face = face
+                    best_u = hit[1]
+                    best_v = hit[2]
                     if wp.static(compute_normal):
                         inv_scale = wp.vec3f(
                             1.0 / wp.where(scale[0] != 0.0, scale[0], 1.0e-6),
                             1.0 / wp.where(scale[1] != 0.0, scale[1], 1.0e-6),
                             1.0 / wp.where(scale[2] != 0.0, scale[2], 1.0e-6),
                         )
-                        normal = wp.normalize(wp.cw_mul(result.normal, inv_scale))
-                    return hit_t, normal, result.u, result.v, result.face, rejected, False
-                # The closest-hit API picks an arbitrary triangle at a tied
-                # distance. Search its local BVH neighborhood before spending
-                # the budget so an accepted coplanar face wins the tie.
-                position = query_origin + direction * result.t
-                magnitude = wp.max(1.0, wp.max(wp.abs(position[0]), wp.max(wp.abs(position[1]), wp.abs(position[2]))))
-                radius = 4.0 * (_next_float(magnitude, True) - magnitude)
-                nearby = wp.mesh_query_aabb(mesh_id, position - wp.vec3f(radius), position + wp.vec3f(radius))
-                face = wp.int32(0)
-                while wp.mesh_query_next(nearby, face):
-                    if face == result.face:
-                        continue
-                    a = wp.mesh_get_point(mesh_id, 3 * face)
-                    b = wp.mesh_get_point(mesh_id, 3 * face + 1)
-                    c = wp.mesh_get_point(mesh_id, 3 * face + 2)
-                    candidate = _intersect_triangle(query_origin, direction, a, b, c)
-                    if candidate[0] == result.t:
-                        face_normal = wp.mesh_eval_face_normal(mesh_id, face)
-                        if (not cull_backfaces or wp.dot(direction, face_normal) < 0.0) and accepts_hit(
-                            material, scalar_opacity, mesh_id, face, candidate[1], candidate[2]
-                        ):
-                            normal = wp.vec3f(0.0)
-                            if wp.static(compute_normal):
-                                inv_scale = wp.vec3f(
-                                    1.0 / wp.where(scale[0] != 0.0, scale[0], 1.0e-6),
-                                    1.0 / wp.where(scale[1] != 0.0, scale[1], 1.0e-6),
-                                    1.0 / wp.where(scale[2] != 0.0, scale[2], 1.0e-6),
-                                )
-                                normal = wp.normalize(wp.cw_mul(face_normal, inv_scale))
-                            return hit_t, normal, candidate[1], candidate[2], face, rejected, False
-                if rejected >= max_rejections:
-                    return -1.0, wp.vec3f(0.0), 0.0, 0.0, -1, rejected, True
-                rejected += 1
-                same_face_retries = 0
-                last_rejected_face = result.face
-                if rejected == 1:
-                    direction_max = wp.max(wp.abs(direction[0]), wp.max(wp.abs(direction[1]), wp.abs(direction[2])))
-                    origin_max = wp.max(1.0, wp.max(wp.abs(origin[0]), wp.max(wp.abs(origin[1]), wp.abs(origin[2]))))
-            hit_position = query_origin + direction * result.t
-
-            hit_max = wp.max(wp.abs(hit_position[0]), wp.max(wp.abs(hit_position[1]), wp.abs(hit_position[2])))
-            coordinate = wp.max(origin_max, hit_max)
-            position_ulp = _next_float(coordinate, True) - coordinate
-            advance = wp.max(4.0 * position_ulp / direction_max, _next_float(hit_t, True) - hit_t)
-            if same_face_retry:
-                # Escape grazing or rounded self-hits in logarithmic time.
-                advance = wp.max(advance, 2.0 * last_advance)
-            next_offset = _next_float(hit_t + advance, True)
-            last_advance = next_offset - hit_t
-            query_origin = hit_position + direction * last_advance
-            offset = next_offset
-        return -1.0, wp.vec3f(0.0), 0.0, 0.0, -1, rejected, False
+                        best_normal = wp.normalize(wp.cw_mul(normal, inv_scale))
+        if best_face < 0:
+            return -1.0, wp.vec3f(0.0), 0.0, 0.0, -1
+        return best, best_normal, best_u, best_v, best_face
 
     return intersect
 
 
 ray_intersect_mesh_cutout = make_mesh_cutout_intersection(True)
-ray_intersect_mesh_cutout_no_normal = make_mesh_cutout_intersection(False)

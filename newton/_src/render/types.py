@@ -194,10 +194,8 @@ class RenderConfig:
     affected pixel is cleared and marked in
     :attr:`~newton.sensors.SensorCamera.alpha_truncated_image`.
 
-    On OptiX, accepted surfaces win exact distance ties; only rejected
-    cutouts strictly closer than the accepted surface consume the budget.
-    Warp checks exact ties within a mesh before rejecting a face, but its
-    origin advance can skip very close, noncoincident intersections.
+    Accepted surfaces win exact distance ties; only rejected cutouts strictly
+    closer than the nearest accepted surface consume the budget.
     """
 
     gaussians_mode: GaussianRenderMode = GaussianRenderMode.FAST
