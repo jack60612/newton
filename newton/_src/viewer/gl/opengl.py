@@ -197,6 +197,7 @@ class MeshGL:
         dynamic=False,
         *,
         enable_cuda_interop=False,
+        texture_cache=None,
     ):
         """Initialize mesh data with vertices and indices."""
         gl = RendererGL.gl
@@ -218,6 +219,8 @@ class MeshGL:
         self.texture_id = None
         self._texture_source = None
         self._texture_has_alpha = False
+        self._texture_cache = texture_cache
+        self._texture_cache_key = None
         self.opacity_texture_id = None
         self._owns_opacity_texture = False
         self.opacity_threshold = 0.0
@@ -313,8 +316,7 @@ class MeshGL:
                 gl.glDeleteTextures(1, self.opacity_texture_id)
                 self.opacity_texture_id = None
                 self._owns_opacity_texture = False
-            if hasattr(self, "texture_id") and self.texture_id is not None:
-                gl.glDeleteTextures(1, self.texture_id)
+            self._release_texture()
         except Exception:
             # Ignore any errors if the GL context has already been torn down
             pass
@@ -408,41 +410,57 @@ class MeshGL:
             device=self.device,
         )
 
+    def _release_texture(self):
+        if self.texture_id is None:
+            return
+        if self._texture_cache_key is not None:
+            entry = self._texture_cache[self._texture_cache_key]
+            entry[2] -= 1
+            if entry[2] == 0:
+                RendererGL.gl.glDeleteTextures(1, self.texture_id)
+                del self._texture_cache[self._texture_cache_key]
+            self._texture_cache_key = None
+        else:
+            RendererGL.gl.glDeleteTextures(1, self.texture_id)
+        self.texture_id = None
+
     def update_texture(self, texture=None, *, reuse_texture=False):
         # Only immutable model visuals opt in; ordinary log_mesh calls can
         # mutate an image in place and must upload it again.
         if reuse_texture and texture is self._texture_source:
             return
         gl = RendererGL.gl
+        key = texture if self._texture_cache is not None and isinstance(texture, str) else None
+        if key is not None and key in self._texture_cache:
+            if self._texture_cache_key == key:
+                return
+            self._release_texture()
+            entry = self._texture_cache[key]
+            entry[2] += 1
+            self.texture_id, self._texture_has_alpha = entry[:2]
+            self._texture_cache_key = key
+            self._texture_source = texture
+            return
         texture_image = None
         if texture is not None:
             from ...utils.texture import load_texture  # noqa: PLC0415
 
             texture_image = load_texture(texture)
 
+        self._release_texture()
         if texture_image is None:
-            if self.texture_id is not None:
-                try:
-                    gl.glDeleteTextures(1, self.texture_id)
-                except Exception:
-                    pass
-                self.texture_id = None
             self._texture_has_alpha = False
             self._texture_source = texture
             return
-
-        if self.texture_id is not None:
-            try:
-                gl.glDeleteTextures(1, self.texture_id)
-            except Exception:
-                pass
-            self.texture_id = None
 
         self._texture_source = None
         texture_id = _upload_texture_from_file(gl, texture_image)
         self._texture_has_alpha = texture_image.ndim == 3 and texture_image.shape[2] == 4
         if texture_id:
             self.texture_id = texture_id
+            if key is not None:
+                self._texture_cache[key] = [texture_id, self._texture_has_alpha, 1]
+                self._texture_cache_key = key
         # Cache deterministic rejection, but leave exceptions retryable.
         self._texture_source = texture
 

@@ -247,6 +247,8 @@ class ViewerGL(ViewerBase):
         if int(enable_cuda_interop) & ~int(ViewerGL.CudaInterop.ALL):
             raise ValueError("enable_cuda_interop contains unsupported flags")
         self._enable_cuda_interop = enable_cuda_interop
+        self._model_texture_cache = {}
+        self._uploading_model_geometry = False
 
         # Initialized below once self.device is available; declared here so
         # close() can safely run if __init__ raises before that point.
@@ -920,7 +922,11 @@ class ViewerGL(ViewerBase):
         geo_src: nt.Mesh | nt.Heightfield | None = None,
         hidden: bool = False,
     ):
-        super().log_geo(name, geo_type, geo_scale, geo_thickness, geo_is_solid, geo_src, hidden)
+        self._uploading_model_geometry = True
+        try:
+            super().log_geo(name, geo_type, geo_scale, geo_thickness, geo_is_solid, geo_src, hidden)
+        finally:
+            self._uploading_model_geometry = False
         if geo_type in (nt.GeoType.MESH, nt.GeoType.CONVEX_MESH) and isinstance(geo_src, nt.Mesh):
             self._apply_mesh_render_material(name, geo_src)
 
@@ -928,7 +934,11 @@ class ViewerGL(ViewerBase):
     def _log_mesh_winding_flipped(
         self, name: str, src: nt.Mesh, thickness: float, is_solid: bool, hidden: bool
     ) -> None:
-        super()._log_mesh_winding_flipped(name, src, thickness, is_solid, hidden)
+        self._uploading_model_geometry = True
+        try:
+            super()._log_mesh_winding_flipped(name, src, thickness, is_solid, hidden)
+        finally:
+            self._uploading_model_geometry = False
         self._apply_mesh_render_material(name, src)
 
     @override
@@ -1058,6 +1068,7 @@ class ViewerGL(ViewerBase):
                 backface_culling=backface_culling,
                 dynamic=dynamic,
                 enable_cuda_interop=self._cuda_interop_enabled(cuda_interop_category),
+                texture_cache=self._model_texture_cache if self._uploading_model_geometry else None,
             )
             if existing is not None:
                 replacement.color = existing.color
