@@ -160,12 +160,21 @@ class TestViewerGLAlphaCutout(unittest.TestCase):
             path = str(Path(tmp) / "leaf.png")
             iio.imwrite(path, self.texture)
             source = self._source(texture=path, opacity_texture=path, opacity_threshold=0.5, double_sided=True)
-            self._log_card(source)
-            before = self._frame()
-            self.viewer.log_geo(
-                "/cutout/other", newton.GeoType.MESH, (1.0, 1.0, 1.0), 0.0, True, geo_src=source, hidden=True
+            name = self.viewer._populate_geometry(newton.GeoType.MESH, (1.0, 1.0, 1.0), 0.0, True, source)
+            device = self.viewer.device
+            self.viewer.log_instances(
+                "/cutout/instance",
+                name,
+                wp.array([wp.transform_identity()], dtype=wp.transform, device=device),
+                wp.array([(1.0, 1.0, 1.0)], dtype=wp.vec3, device=device),
+                wp.array([(1.0, 1.0, 1.0)], dtype=wp.vec3, device=device),
+                wp.array([(0.5, 0.0, 0.0, 1.0)], dtype=wp.vec4, device=device),
             )
-            self.viewer.objects.pop("/cutout/other").destroy()
+            before = self._frame()
+            self.vertices = self.vertices * 0.5
+            other = self._source(texture=path, opacity_texture=path, opacity_threshold=0.5, double_sided=True)
+            other_name = self.viewer._populate_geometry(newton.GeoType.MESH, (1.0, 1.0, 1.0), 0.0, True, other)
+            self.viewer.objects.pop(other_name).destroy()
             after = self._frame()
             for expected, actual in zip(before, after, strict=True):
                 np.testing.assert_array_equal(actual, expected)

@@ -912,6 +912,14 @@ class ViewerGL(ViewerBase):
         mesh.backface_culling = not source.double_sided
 
     @override
+    def _populate_geometry(self, geo_type, geo_scale, thickness, is_solid, geo_src=None, mirror=False):
+        self._uploading_model_geometry = True
+        try:
+            return super()._populate_geometry(geo_type, geo_scale, thickness, is_solid, geo_src, mirror)
+        finally:
+            self._uploading_model_geometry = False
+
+    @override
     def log_geo(
         self,
         name: str,
@@ -922,11 +930,7 @@ class ViewerGL(ViewerBase):
         geo_src: nt.Mesh | nt.Heightfield | None = None,
         hidden: bool = False,
     ):
-        self._uploading_model_geometry = True
-        try:
-            super().log_geo(name, geo_type, geo_scale, geo_thickness, geo_is_solid, geo_src, hidden)
-        finally:
-            self._uploading_model_geometry = False
+        super().log_geo(name, geo_type, geo_scale, geo_thickness, geo_is_solid, geo_src, hidden)
         if geo_type in (nt.GeoType.MESH, nt.GeoType.CONVEX_MESH) and isinstance(geo_src, nt.Mesh):
             self._apply_mesh_render_material(name, geo_src)
 
@@ -934,11 +938,7 @@ class ViewerGL(ViewerBase):
     def _log_mesh_winding_flipped(
         self, name: str, src: nt.Mesh, thickness: float, is_solid: bool, hidden: bool
     ) -> None:
-        self._uploading_model_geometry = True
-        try:
-            super()._log_mesh_winding_flipped(name, src, thickness, is_solid, hidden)
-        finally:
-            self._uploading_model_geometry = False
+        super()._log_mesh_winding_flipped(name, src, thickness, is_solid, hidden)
         self._apply_mesh_render_material(name, src)
 
     @override
