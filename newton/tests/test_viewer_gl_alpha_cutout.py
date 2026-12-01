@@ -4,8 +4,11 @@
 """Headless GL coverage for authored alpha-cutout mesh materials."""
 
 import ctypes
+import tempfile
 import unittest
+from pathlib import Path
 
+import imageio.v3 as iio
 import numpy as np
 import warp as wp
 
@@ -151,6 +154,21 @@ class TestViewerGLAlphaCutout(unittest.TestCase):
         self.assertTrue(np.all(shadow_cut <= shadow_opaque))
         prototype = self.viewer.objects["/cutout/card"]
         self.assertIs(prototype.opacity_texture_id, prototype.texture_id)
+
+    def test_shared_file_texture_survives_other_prototype_deletion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "leaf.png")
+            iio.imwrite(path, self.texture)
+            source = self._source(texture=path, opacity_texture=path, opacity_threshold=0.5, double_sided=True)
+            self._log_card(source)
+            before = self._frame()
+            self.viewer.log_geo(
+                "/cutout/other", newton.GeoType.MESH, (1.0, 1.0, 1.0), 0.0, True, geo_src=source, hidden=True
+            )
+            self.viewer.objects.pop("/cutout/other").destroy()
+            after = self._frame()
+            for expected, actual in zip(before, after, strict=True):
+                np.testing.assert_array_equal(actual, expected)
 
     def test_cutout_keeps_mipmapped_albedo_of_surviving_fragments(self):
         self.viewer.renderer.draw_shadows = False
