@@ -3198,6 +3198,7 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
         self.assertEqual(retained, [(0, 1)])
 
         bodies = ModelStub.shape_body.numpy()
+
         def effective(excludes):
             return {
                 (a, b)
@@ -3207,6 +3208,7 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
                 and (min(bodies[a], bodies[b]), max(bodies[a], bodies[b])) not in excludes
                 and ((types[a] & affinities[b]) or (types[b] & affinities[a]))
             }
+
         self.assertEqual(effective(set(filters)), effective(set(retained)))
 
     def test_body_excludes_ignore_bodies_without_collision_shapes(self):
@@ -3214,8 +3216,8 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
             def __init__(self):
                 self.body_shapes = {0: [0, 1], 1: [], 2: [2], 3: [3], 4: [4]}
 
-            def shape_collision_filter_mask(self, pairs):
-                return np.array([tuple(pair) in {(0, 2), (1, 2), (0, 3)} for pair in pairs], dtype=bool)
+            def shape_collision_filter_pairs_array(self):
+                return np.array([(0, 2), (1, 2), (0, 3)], dtype=np.int64)
 
         model = ModelStub()
         colliding_shapes = np.array([0, 1, 2, 3])

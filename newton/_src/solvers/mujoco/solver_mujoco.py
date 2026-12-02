@@ -6661,37 +6661,29 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         selected_bodies: np.ndarray,
         colliding_shapes: np.ndarray,
     ):
-        """For shape collision filter pairs, find body collision filter pairs that are contained within."""
-
-        shape_set = set(colliding_shapes)
-
-        body_shapes = {}
-        for body in selected_bodies:
-            shapes = model.body_shapes[body]
-            shapes = [s for s in shapes if s in shape_set]
-            if shapes:
-                body_shapes[body] = shapes
-
-        # Bodies without collision geoms cannot collide and need no excludes.
-        selected_bodies = [body for body in selected_bodies if body in body_shapes]
-
-        # Batch all candidate shape pairs into one bulk filter query; per-pair
-        # membership calls dominate this loop for large body selections.
-        bodies_a, bodies_b = np.triu_indices(len(selected_bodies), k=1)
-        candidate_pairs = []
-        pair_counts = np.empty(len(bodies_a), dtype=np.int64)
-        for k, (body_a, body_b) in enumerate(zip(bodies_a, bodies_b, strict=True)):
-            shapes_1 = body_shapes[selected_bodies[body_a]]
-            shapes_2 = body_shapes[selected_bodies[body_b]]
-            pair_counts[k] = len(shapes_1) * len(shapes_2)
-            candidate_pairs.extend((shape_1, shape_2) for shape_1 in shapes_1 for shape_2 in shapes_2)
-
-        filtered = model.shape_collision_filter_mask(np.asarray(candidate_pairs, dtype=np.int64).reshape((-1, 2)))
-        # A body pair is excluded when every one of its shape pairs is filtered.
-        unfiltered_cumulative = np.concatenate(([0], np.cumsum(~filtered)))
-        segment_ends = np.cumsum(pair_counts)
-        excluded = unfiltered_cumulative[segment_ends] == unfiltered_cumulative[segment_ends - pair_counts]
-        return [(selected_bodies[bodies_a[k]], selected_bodies[bodies_b[k]]) for k in np.flatnonzero(excluded)]
+        """Find whole-body exclusions without enumerating unrelated shape pairs."""
+        shape_set = set(map(int, colliding_shapes))
+        body_shapes = {
+            int(body): [int(shape) for shape in model.body_shapes[body] if shape in shape_set]
+            for body in selected_bodies
+        }
+        shape_bodies = {shape: body for body, shapes in body_shapes.items() for shape in shapes}
+        counts: dict[tuple[int, int], int] = {}
+        for shape_a, shape_b in model.shape_collision_filter_pairs_array():
+            body_a = shape_bodies.get(int(shape_a))
+            body_b = shape_bodies.get(int(shape_b))
+            if body_a is None or body_b is None or body_a == body_b:
+                continue
+            pair = (min(body_a, body_b), max(body_a, body_b))
+            counts[pair] = counts.get(pair, 0) + 1
+        order = {int(body): index for index, body in enumerate(selected_bodies)}
+        excluded = [
+            pair for pair, count in counts.items() if count == len(body_shapes[pair[0]]) * len(body_shapes[pair[1]])
+        ]
+        return sorted(
+            ((a, b) if order[a] < order[b] else (b, a) for a, b in excluded),
+            key=lambda pair: (order[pair[0]], order[pair[1]]),
+        )
 
     @staticmethod
     def _find_static_collision_filter_pairs(model: Model, selected_shapes: np.ndarray) -> list[tuple[int, int]]:
