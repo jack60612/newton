@@ -3198,6 +3198,7 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
         self.assertEqual(retained, [(0, 1)])
 
         bodies = ModelStub.shape_body.numpy()
+
         def effective(excludes):
             return {
                 (a, b)
@@ -3207,6 +3208,7 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
                 and (min(bodies[a], bodies[b]), max(bodies[a], bodies[b])) not in excludes
                 and ((types[a] & affinities[b]) or (types[b] & affinities[a]))
             }
+
         self.assertEqual(effective(set(filters)), effective(set(retained)))
 
     def test_body_excludes_ignore_bodies_without_collision_shapes(self):
@@ -3214,8 +3216,8 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
             def __init__(self):
                 self.body_shapes = {0: [0, 1], 1: [], 2: [2], 3: [3], 4: [4]}
 
-            def shape_collision_filter_mask(self, pairs):
-                return np.array([tuple(pair) in {(0, 2), (1, 2), (0, 3)} for pair in pairs], dtype=bool)
+            def shape_collision_filter_pairs_array(self):
+                return np.array([(0, 2), (1, 2), (0, 3)], dtype=np.int64)
 
         model = ModelStub()
         colliding_shapes = np.array([0, 1, 2, 3])
@@ -3226,6 +3228,40 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
                     SolverMuJoCo._find_body_collision_filter_pairs(model, np.array(bodies), colliding_shapes),
                     expected,
                 )
+
+    def test_sparse_body_excludes_preserve_compiled_model(self):
+        builder = newton.ModelBuilder()
+        bodies = [builder.add_body() for _ in range(4)]
+        shapes = [[builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1) for _ in range(2)] for body in bodies]
+        for a in shapes[0]:
+            for b in shapes[1]:
+                builder.add_shape_collision_filter_pair(a, b)
+        builder.add_shape_collision_filter_pair(shapes[1][0], shapes[2][0])
+        model = builder.finalize(device="cpu")
+
+        def exhaustive(model, selected_bodies, colliding_shapes):
+            selected = set(colliding_shapes)
+            result = []
+            for i, body_a in enumerate(selected_bodies):
+                a = [s for s in model.body_shapes[body_a] if s in selected]
+                for body_b in selected_bodies[i + 1 :]:
+                    b = [s for s in model.body_shapes[body_b] if s in selected]
+                    if a and b and all(model.shape_collision_filter_contains(x, y) for x in a for y in b):
+                        result.append((body_a, body_b))
+            return result
+
+        with patch.object(SolverMuJoCo, "_find_body_collision_filter_pairs", side_effect=exhaustive):
+            reference = SolverMuJoCo(model, use_mujoco_cpu=True)
+        actual = SolverMuJoCo(model, use_mujoco_cpu=True)
+        with tempfile.TemporaryDirectory() as directory:
+            reference_path = os.path.join(directory, "reference.mjb")
+            actual_path = os.path.join(directory, "actual.mjb")
+            reference._mujoco.mj_saveModel(reference.mj_model, reference_path, None)
+            actual._mujoco.mj_saveModel(actual.mj_model, actual_path, None)
+            with open(reference_path, "rb") as f:
+                expected = f.read()
+            with open(actual_path, "rb") as f:
+                self.assertEqual(f.read(), expected)
 
     def test_large_graph_skips_before_pair_enumeration(self):
         """Skip large mask graphs before enumerating every shape pair."""

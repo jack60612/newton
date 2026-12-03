@@ -6672,26 +6672,24 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if shapes:
                 body_shapes[body] = shapes
 
-        # Bodies without collision geoms cannot collide and need no excludes.
-        selected_bodies = [body for body in selected_bodies if body in body_shapes]
-
-        # Batch all candidate shape pairs into one bulk filter query; per-pair
-        # membership calls dominate this loop for large body selections.
-        bodies_a, bodies_b = np.triu_indices(len(selected_bodies), k=1)
-        candidate_pairs = []
-        pair_counts = np.empty(len(bodies_a), dtype=np.int64)
-        for k, (body_a, body_b) in enumerate(zip(bodies_a, bodies_b, strict=True)):
-            shapes_1 = body_shapes[selected_bodies[body_a]]
-            shapes_2 = body_shapes[selected_bodies[body_b]]
-            pair_counts[k] = len(shapes_1) * len(shapes_2)
-            candidate_pairs.extend((shape_1, shape_2) for shape_1 in shapes_1 for shape_2 in shapes_2)
-
-        filtered = model.shape_collision_filter_mask(np.asarray(candidate_pairs, dtype=np.int64).reshape((-1, 2)))
-        # A body pair is excluded when every one of its shape pairs is filtered.
-        unfiltered_cumulative = np.concatenate(([0], np.cumsum(~filtered)))
-        segment_ends = np.cumsum(pair_counts)
-        excluded = unfiltered_cumulative[segment_ends] == unfiltered_cumulative[segment_ends - pair_counts]
-        return [(selected_bodies[bodies_a[k]], selected_bodies[bodies_b[k]]) for k in np.flatnonzero(excluded)]
+        # A wholly excluded body pair must appear in the sparse shape-filter
+        # list. Count those pairs instead of enumerating every body/shape pair.
+        shape_owner = {
+            shape: index for index, body in enumerate(selected_bodies) for shape in body_shapes.get(body, ())
+        }
+        counts = {}
+        for shape_a, shape_b in model.shape_collision_filter_pairs_array():
+            a = shape_owner.get(shape_a)
+            b = shape_owner.get(shape_b)
+            if a is None or b is None or a == b:
+                continue
+            pair = (min(a, b), max(a, b))
+            counts[pair] = counts.get(pair, 0) + 1
+        return [
+            (selected_bodies[a], selected_bodies[b])
+            for (a, b), count in sorted(counts.items())
+            if count == len(body_shapes[selected_bodies[a]]) * len(body_shapes[selected_bodies[b]])
+        ]
 
     @staticmethod
     def _find_static_collision_filter_pairs(model: Model, selected_shapes: np.ndarray) -> list[tuple[int, int]]:
