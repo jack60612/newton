@@ -98,6 +98,26 @@ class TestConvexSupportAcceleration(unittest.TestCase):
                     )
                     self.assertEqual(_convex_hull_adjacency(source) is not None, valid)
 
+    def test_hull_adjacency_orients_mixed_windings_outward(self):
+        """The edge-face records remain outward when input face windings vary."""
+        mesh = newton.Mesh.create_box(1.0, 1.0, 1.0, duplicate_vertices=False, compute_inertia=False)
+        triangles = np.asarray(mesh.indices).reshape(-1, 3).copy()
+        triangles[::2] = triangles[::2, ::-1]
+        source = newton.Mesh(compute_inertia=False, vertices=mesh.vertices, indices=triangles)
+        result = _convex_hull_adjacency(source)
+        self.assertIsNotNone(result)
+        adjacency, edges = result
+        vertices = np.asarray(mesh.vertices)
+        center = vertices.mean(axis=0)
+        for a, b, c1, c2 in edges:
+            self.assertIn(b, adjacency[a])
+            self.assertGreater(
+                float(np.dot(np.cross(vertices[b] - vertices[a], vertices[c1] - vertices[a]), vertices[a] - center)), 0
+            )
+            self.assertGreater(
+                float(np.dot(np.cross(vertices[c2] - vertices[a], vertices[b] - vertices[a]), vertices[a] - center)), 0
+            )
+
     def test_hull_validation_does_not_weld_away_a_missing_small_face(self):
         """Keep a narrow opening visible when validating a nearly closed source mesh."""
         from scipy.spatial import ConvexHull
