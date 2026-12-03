@@ -70,7 +70,12 @@ from .equality import (
     _register_equality_constraint_attributes,
     _register_equality_tendon_attributes,
 )
-from .geometry import build_shape_layout, compile_layout_collision_masks
+from .geometry import (
+    ShapeLayout,
+    build_shape_layout,
+    compile_layout_collision_exceptions,
+    compile_layout_collision_masks,
+)
 from .joint_springs import finalize_springref, finalize_stiffness
 from .kernels import (
     _sync_nacon_count,
@@ -115,6 +120,7 @@ from .kernels import (
     update_body_mass_ipos_kernel,
     update_connect_constraint_anchors_kernel,
     update_connect_constraint_rel_xform_at_qref_kernel,
+    update_derived_pair_properties_kernel,
     update_dof_armature_kernel,
     update_dof_force_properties_kernel,
     update_eq_data_and_active_kernel,
@@ -3532,6 +3538,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
             # Build pair kwargs
             pair_kwargs: dict[str, Any] = {
+                "name": f"newton_authored_pair_{i}",
                 "geomname1": geom_name1,
                 "geomname2": geom_name2,
             }
@@ -5900,6 +5907,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             self._update_geom_properties()
             self._update_site_properties()
             self._update_pair_properties()
+            self._update_derived_pair_properties()
             self._invalidate_contact_fast_path()
         if flags & ModelFlags.MODEL_PROPERTIES:
             self._update_model_properties()
@@ -7935,7 +7943,33 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         compiled_masks = None
         compiled_collision_type = None
         compiled_collision_affinity = None
-        if heterogeneous_geoms:
+        restored_collision_pairs: list[tuple[int, int]] = []
+        use_pair_filters = (
+            self._use_mujoco_contacts
+            and not disable_contacts
+            and not use_preserved_collision_masks
+            and len(colliding_shapes) > NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT
+        )
+        if use_pair_filters:
+            # Newton's shape graph, not MuJoCo's implicit parent rule, decides
+            # which adjacent articulated bodies may collide.
+            spec.option.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_FILTERPARENT)
+            collision_layout = (
+                shape_layout.select(collision_slots)
+                if shape_layout is not None
+                else ShapeLayout(
+                    colliding_shapes,
+                    colliding_shapes.reshape(1, -1),
+                    model.shape_body.numpy()[colliding_shapes],
+                    np.ones(len(colliding_shapes), dtype=bool),
+                )
+            )
+            compiled_masks, body_filters, static_body_filters, restored_collision_pairs = (
+                compile_layout_collision_exceptions(model, collision_layout)
+            )
+            filtered_static_shapes = {shape for shape, _ in static_body_filters}
+            use_preserved_collision_masks = False
+        elif heterogeneous_geoms:
             if self._use_mujoco_contacts and not disable_contacts:
                 compiled_masks = compile_layout_collision_masks(model, shape_layout.select(collision_slots))
             else:
@@ -9145,9 +9179,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # whether any geom pair could pass MuJoCo's symmetric mask test.
         collision_type = shape_mjc_contype if use_preserved_collision_masks else compiled_collision_type
         collision_affinity = shape_mjc_conaffinity if use_preserved_collision_masks else compiled_collision_affinity
-        for b1, b2 in self._body_filters_requiring_excludes(
-            model, colliding_shapes, body_filters, collision_type, collision_affinity
-        ):
+        excluded_bodies = (
+            body_filters
+            if use_pair_filters
+            else self._body_filters_requiring_excludes(
+                model, colliding_shapes, body_filters, collision_type, collision_affinity
+            )
+        )
+        for b1, b2 in excluded_bodies:
             mb1, mb2 = body_mapping[b1], body_mapping[b2]
             spec.add_exclude(bodyname1=mj_bodies[mb1].name, bodyname2=mj_bodies[mb2].name)
         for shape, body in static_body_filters:
@@ -9158,6 +9197,23 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         # add explicit contact pairs from custom attributes
         self._init_pairs(model, spec, shape_mapping, first_world)
+        generated_pair_names = []
+        authored_pairs = set()
+        if pair_count and mujoco_attrs is not None:
+            pair_world = mujoco_attrs.pair_world.numpy()
+            pair_geom1 = mujoco_attrs.pair_geom1.numpy()
+            pair_geom2 = mujoco_attrs.pair_geom2.numpy()
+            authored_pairs = {
+                tuple(sorted((int(a), int(b))))
+                for world, a, b in zip(pair_world, pair_geom1, pair_geom2, strict=True)
+                if int(world) == first_world or int(world) < 0
+            }
+        for shape_a, shape_b in restored_collision_pairs:
+            if tuple(sorted((shape_a, shape_b))) in authored_pairs:
+                continue
+            name = f"newton_filter_pair_{len(generated_pair_names)}"
+            spec.add_pair(name=name, geomname1=shape_mapping[shape_a], geomname2=shape_mapping[shape_b])
+            generated_pair_names.append(name)
 
         selected_tendons, mjc_tendon_names = self._init_tendons(
             model, spec, joint_mapping, shape_mapping, site_mapping, first_world
@@ -9276,6 +9332,43 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             kinematic_welds.append(eq)
 
         self.mj_model = spec.compile()
+        generated_pair_ids = np.asarray(
+            [mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_PAIR, name) for name in generated_pair_names],
+            dtype=np.int32,
+        )
+        if len(generated_pair_ids):
+            ga = self.mj_model.pair_geom1[generated_pair_ids]
+            gb = self.mj_model.pair_geom2[generated_pair_ids]
+            pa, pb = self.mj_model.geom_priority[ga], self.mj_model.geom_priority[gb]
+            da, db = self.mj_model.geom_condim[ga], self.mj_model.geom_condim[gb]
+            self.mj_model.pair_dim[generated_pair_ids] = np.where(
+                pa > pb, da, np.where(pb > pa, db, np.maximum(da, db))
+            )
+        self._generated_pair_ids = wp.array(generated_pair_ids, dtype=wp.int32, device=model.device)
+        nworld = model.world_count if separate_worlds else 1
+        authored_mapping = np.full((nworld, self.mj_model.npair), -1, dtype=np.int32)
+        if pair_count and mujoco_attrs is not None:
+            lookup = {
+                (int(world), *sorted((int(a), int(b)))): i
+                for i, (world, a, b) in enumerate(zip(pair_world, pair_geom1, pair_geom2, strict=True))
+            }
+            for i, (world, a, b) in enumerate(zip(pair_world, pair_geom1, pair_geom2, strict=True)):
+                if int(world) != first_world and int(world) >= 0:
+                    continue
+                pair_id = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_PAIR, f"newton_authored_pair_{i}")
+                if pair_id < 0:
+                    continue
+                for target_world in range(nworld):
+                    if shape_layout is None:
+                        authored_mapping[target_world, pair_id] = i
+                        continue
+                    target_a = int(shape_world_mapping.get(int(a), (int(a),) * nworld)[target_world])
+                    target_b = int(shape_world_mapping.get(int(b), (int(b),) * nworld)[target_world])
+                    lo, hi = sorted((target_a, target_b))
+                    authored_mapping[target_world, pair_id] = lookup.get(
+                        (target_world, lo, hi), lookup.get((-1, lo, hi), -1)
+                    )
+        self._mjc_pair_to_newton_pair = wp.array(authored_mapping, dtype=wp.int32, device=model.device)
         if not self.use_mujoco_cpu and np.any(self.mj_model.actuator_armature != 0.0):
             warnings.warn(
                 "SolverMuJoCo's MuJoCo-Warp backend does not support actuator armature. "
@@ -9378,6 +9471,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 # MuJoCo Warp consumes only the compiled runtime policy. Keep
                 # the authoring policy on the CPU model for inspection and MJCF export.
                 self.mj_model.tree_sleep_policy[:] = sleep_policies
+            self._update_derived_pair_properties()
 
             # MuJoCo-Warp 3.15 folds actuator damping into DOF/tendon damping.
             # Keep that construction-time contribution when publishing Newton's
@@ -11022,6 +11116,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             device=self.model.device,
         )
+        if self.use_mujoco_cpu:
+            for name in ("geom_friction", "geom_solref", "geom_solimp", "geom_solmix", "geom_margin", "geom_gap"):
+                getattr(self.mj_model, name)[:] = getattr(self.mjw_model, name).numpy()[0]
 
     def _update_site_properties(self) -> None:
         """Update MuJoCo site poses and sizes from Newton shape properties.
@@ -11324,21 +11421,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             attr is not None
             for attr in [pair_solref, pair_solreffriction, pair_solimp, pair_margin, pair_gap, pair_friction]
         ):
-            # Compute pairs_per_world from Newton custom attributes
-            pair_world_attr = getattr(mujoco_attrs, "pair_world", None)
-            if pair_world_attr is not None:
-                total_pairs = len(pair_world_attr)
-                pairs_per_world = total_pairs // self.model.world_count
-            else:
-                pairs_per_world = npair
-
             world_count = self.mjw_data.nworld
-
             wp.launch(
                 update_pair_properties_kernel,
                 dim=(world_count, npair),
                 inputs=[
-                    pairs_per_world,
+                    self._mjc_pair_to_newton_pair,
                     pair_solref,
                     pair_solreffriction,
                     pair_solimp,
@@ -11356,6 +11444,41 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 ],
                 device=self.model.device,
             )
+
+    def _update_derived_pair_properties(self):
+        """Keep filter-generated pairs equal to their automatic geom contacts."""
+        if not len(self._generated_pair_ids):
+            return
+        m = self.mjw_model
+        wp.launch(
+            update_derived_pair_properties_kernel,
+            dim=(m.pair_solref.shape[0], len(self._generated_pair_ids)),
+            inputs=[
+                self._generated_pair_ids,
+                m.pair_geom1,
+                m.pair_geom2,
+                m.geom_condim,
+                m.geom_priority,
+                m.geom_solmix,
+                m.geom_solref,
+                m.geom_solimp,
+                m.geom_friction,
+                m.geom_margin,
+                m.geom_gap,
+            ],
+            outputs=[m.pair_solref, m.pair_solreffriction, m.pair_solimp, m.pair_margin, m.pair_gap, m.pair_friction],
+            device=self.model.device,
+        )
+        if self.use_mujoco_cpu:
+            for name in (
+                "pair_solref",
+                "pair_solreffriction",
+                "pair_solimp",
+                "pair_margin",
+                "pair_gap",
+                "pair_friction",
+            ):
+                getattr(self.mj_model, name)[:] = getattr(m, name).numpy()[0]
 
     def _update_model_properties(self):
         """Update model properties including gravity in the MuJoCo model."""

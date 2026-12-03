@@ -3366,7 +3366,8 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
                 compiled = SolverMuJoCo._compile_newton_collision_masks(model, np.arange(shape_count))
                 self.assertFalse(compiled.exact)
                 solver = SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=True)
-                self.assertEqual(len(np.unique(solver.mj_model.geom_contype)), clique_size)
+                if shape_count <= 256:
+                    self.assertEqual(len(np.unique(solver.mj_model.geom_contype)), clique_size)
                 if clique_size == 32:
                     self.assertIn(-2147483648, solver.mj_model.geom_contype)
                 # Constructor poses are separated. Exercise the complete graph
@@ -3383,6 +3384,179 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
                     for contact in data.contact[: data.ncon]
                 }
                 self.assertEqual(actual, expected)
+
+    def test_large_graph_keeps_allowed_parent_child_contacts(self):
+        import mujoco
+
+        builder = newton.ModelBuilder()
+        parent = builder.add_link(label="parent")
+        child = builder.add_link(label="child")
+        root = builder.add_joint_free(parent)
+        joint = builder.add_joint_revolute(
+            parent,
+            child,
+            parent_xform=wp.transform(wp.vec3(0.0, 0.0, 0.15), wp.quat_identity()),
+            collision_filter_parent=False,
+        )
+        builder.add_articulation([root, joint])
+        a = builder.add_shape_sphere(parent, radius=0.1)
+        b = builder.add_shape_sphere(child, radius=0.1)
+        cfg = newton.ModelBuilder.ShapeConfig(collision_group=0)
+        for i in range(255):
+            builder.add_shape_sphere(
+                -1, xform=wp.transform(wp.vec3(100.0 + i, 0.0, 0.0), wp.quat_identity()), radius=0.01, cfg=cfg
+            )
+        model = builder.finalize(device="cpu")
+        solver = SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=True)
+        data = mujoco.MjData(solver.mj_model)
+        mujoco.mj_forward(solver.mj_model, data)
+        mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+        self.assertIn({a, b}, [{int(mapping[c.geom1]), int(mapping[c.geom2])} for c in data.contact[: data.ncon]])
+
+    def test_large_graph_filters_one_static_dynamic_geom_pair(self):
+        import mujoco
+
+        builder = newton.ModelBuilder()
+        static = builder.add_shape_sphere(-1, radius=0.1)
+        body = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.15), wp.quat_identity()))
+        builder.add_articulation([builder.add_joint_free(body)])
+        allowed = builder.add_shape_sphere(body, radius=0.1)
+        filtered = builder.add_shape_sphere(body, radius=0.1)
+        builder.add_shape_collision_filter_pair(static, filtered)
+        cfg = newton.ModelBuilder.ShapeConfig(collision_group=0)
+        for i in range(254):
+            builder.add_shape_sphere(
+                -1, xform=wp.transform(wp.vec3(100.0 + i, 0.0, 0.0), wp.quat_identity()), radius=0.01, cfg=cfg
+            )
+        model = builder.finalize(device="cpu")
+        solver = SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=True)
+        data = mujoco.MjData(solver.mj_model)
+        mujoco.mj_forward(solver.mj_model, data)
+        mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+        contacts = {tuple(sorted((int(mapping[c.geom1]), int(mapping[c.geom2])))) for c in data.contact[: data.ncon]}
+        self.assertEqual(contacts, {tuple(sorted((static, allowed)))})
+
+    def test_large_shape_filter_pair_matches_automatic_contact_after_material_update(self):
+        """A restored geom pair has the same material as an automatic contact."""
+        import mujoco
+
+        def build(filtered):
+            builder = newton.ModelBuilder()
+            SolverMuJoCo.register_custom_attributes(builder)
+            first = builder.add_link(label="first")
+            second = builder.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.15), wp.quat_identity()), label="second")
+            for body in (first, second):
+                builder.add_articulation([builder.add_joint_free(body)])
+            cfg = newton.ModelBuilder.ShapeConfig(mu=0.35, ke=3000.0, kd=75.0, margin=0.004, gap=0.002)
+            a = builder.add_shape_sphere(first, radius=0.1, cfg=cfg, label="contact_a")
+            extra = builder.add_shape_sphere(first, radius=0.1, cfg=cfg, label="filtered")
+            b = builder.add_shape_sphere(second, radius=0.1, cfg=cfg, label="contact_b")
+            for i in range(254):
+                builder.add_shape_sphere(
+                    -1,
+                    xform=wp.transform(wp.vec3(100.0 + i, 0.0, 0.0), wp.quat_identity()),
+                    radius=0.01,
+                    cfg=newton.ModelBuilder.ShapeConfig(collision_group=0),
+                    label=f"filler_{i}",
+                )
+            if filtered:
+                builder.add_shape_collision_filter_pair(extra, b)
+            model = builder.finalize(device="cpu")
+            solmix = model.mujoco.geom_solmix.numpy()
+            solmix[a], solmix[b] = 2.0, 1.0
+            model.mujoco.geom_solmix.assign(solmix)
+            solimp = model.mujoco.geom_solimp.numpy()
+            solimp[a] = (0.8, 0.9, 0.01, 0.5, 2.0)
+            solimp[b] = (0.7, 0.8, 0.02, 0.4, 3.0)
+            model.mujoco.geom_solimp.assign(solimp)
+            return model, SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=True), a, b
+
+        auto_model, auto, a, b = build(False)
+        pair_model, explicit, _, _ = build(True)
+        self.assertGreater(explicit.mj_model.npair, 0)
+
+        def contact(solver):
+            data = mujoco.MjData(solver.mj_model)
+            mujoco.mj_forward(solver.mj_model, data)
+            mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+            if solver is explicit:
+                self.assertNotIn(
+                    {1, b},
+                    [{int(mapping[c.geom1]), int(mapping[c.geom2])} for c in data.contact[: data.ncon]],
+                )
+            c = next(c for c in data.contact[: data.ncon] if {int(mapping[c.geom1]), int(mapping[c.geom2])} == {a, b})
+            return {
+                name: np.array(getattr(c, name), copy=True)
+                for name in ("dim", "friction", "solref", "solimp", "includemargin")
+            }
+
+        def compare():
+            automatic, restored = contact(auto), contact(explicit)
+            for name in automatic:
+                np.testing.assert_allclose(automatic[name], restored[name], rtol=1e-5, atol=1e-7, err_msg=name)
+
+        compare()
+        for model, solver in ((auto_model, auto), (pair_model, explicit)):
+            mu = model.shape_material_mu.numpy()
+            mu[b] = 0.8
+            model.shape_material_mu.assign(mu)
+            ke = model.shape_material_ke.numpy()
+            ke[a] *= 2.0
+            model.shape_material_ke.assign(ke)
+            margin = model.shape_margin.numpy()
+            margin[a] = 0.006
+            model.shape_margin.assign(margin)
+            gap = model.shape_gap.numpy()
+            gap[b] = 0.003
+            model.shape_gap.assign(gap)
+            solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+        compare()
+
+    def test_generated_pair_materials_follow_each_world(self):
+        """Per-world geom material changes propagate to restored native contacts."""
+        template = newton.ModelBuilder()
+        first = template.add_link(label="first")
+        second = template.add_link(xform=wp.transform(wp.vec3(0.0, 0.0, 0.15), wp.quat_identity()), label="second")
+        for body in (first, second):
+            template.add_articulation([template.add_joint_free(body)])
+        a = template.add_shape_sphere(first, radius=0.1)
+        extra = template.add_shape_sphere(first, radius=0.1)
+        b = template.add_shape_sphere(second, radius=0.1)
+        template.add_shape_collision_filter_pair(extra, b)
+        builder = newton.ModelBuilder()
+        cfg = newton.ModelBuilder.ShapeConfig(collision_group=0)
+        for i in range(254):
+            builder.add_shape_sphere(
+                -1, xform=wp.transform(wp.vec3(100.0 + i, 0.0, 0.0), wp.quat_identity()), radius=0.01, cfg=cfg
+            )
+        builder.add_world(template)
+        builder.add_world(template)
+        model = builder.finalize(device="cpu")
+        solver = SolverMuJoCo(model, use_mujoco_contacts=True)
+        world_shapes = [np.flatnonzero(model.shape_world.numpy() == world) for world in range(2)]
+        shape_a = np.asarray([shapes[a] for shapes in world_shapes])
+        shape_b = np.asarray([shapes[b] for shapes in world_shapes])
+        mu = model.shape_material_mu.numpy()
+        mu[shape_a] = (0.2, 0.4)
+        mu[shape_b] = (0.5, 0.8)
+        model.shape_material_mu.assign(mu)
+        solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+        import mujoco_warp
+
+        mujoco_warp.forward(solver.mjw_model, solver.mjw_data)
+        count = int(solver.mjw_data.nacon.numpy()[0])
+        worlds = solver.mjw_data.contact.worldid.numpy()[:count]
+        geoms = solver.mjw_data.contact.geom.numpy()[:count]
+        friction = solver.mjw_data.contact.friction.numpy()[:count]
+        mapping = solver.mjc_geom_to_newton_shape.numpy()
+        for world, expected in enumerate((0.5, 0.8)):
+            rows = [
+                i
+                for i in range(count)
+                if worlds[i] == world and set(mapping[world, geoms[i]]) == {shape_a[world], shape_b[world]}
+            ]
+            self.assertEqual(len(rows), 1)
+            self.assertAlmostEqual(float(friction[rows[0], 0]), expected, places=6)
 
 
 class TestMuJoCoSolverGeomProperties(unittest.TestCase):

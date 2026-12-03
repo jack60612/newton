@@ -3426,7 +3426,7 @@ def convert_qfrc_from_mj_kernel(
 
 @wp.kernel
 def update_pair_properties_kernel(
-    pairs_per_world: int,
+    pair_mapping: wp.array2d[int],
     pair_solref_in: wp.array[wp.vec2],
     pair_solreffriction_in: wp.array[wp.vec2],
     pair_solimp_in: wp.array[vec5],
@@ -3447,7 +3447,9 @@ def update_pair_properties_kernel(
     (solref, solimp, margin, gap, friction) from Newton custom attributes.
     """
     world, mjc_pair = wp.tid()
-    newton_pair = world * pairs_per_world + mjc_pair
+    newton_pair = pair_mapping[world, mjc_pair]
+    if newton_pair < 0:
+        return
 
     if pair_solref_in:
         pair_solref_out[world, mjc_pair] = pair_solref_in[newton_pair]
@@ -3466,6 +3468,50 @@ def update_pair_properties_kernel(
 
     if pair_friction_in:
         pair_friction_out[world, mjc_pair] = pair_friction_in[newton_pair]
+
+
+@wp.kernel
+def update_derived_pair_properties_kernel(
+    generated_pairs: wp.array[int],
+    pair_geom1: wp.array[int],
+    pair_geom2: wp.array[int],
+    geom_condim: wp.array[int],
+    geom_priority: wp.array[int],
+    geom_solmix: wp.array2d[float],
+    geom_solref: wp.array2d[wp.vec2],
+    geom_solimp: wp.array2d[vec5],
+    geom_friction: wp.array2d[wp.vec3],
+    geom_margin: wp.array2d[float],
+    geom_gap: wp.array2d[float],
+    pair_solref: wp.array2d[wp.vec2],
+    pair_solreffriction: wp.array2d[wp.vec2],
+    pair_solimp: wp.array2d[vec5],
+    pair_margin: wp.array2d[float],
+    pair_gap: wp.array2d[float],
+    pair_friction: wp.array2d[vec5],
+):
+    """Refresh filter-generated pair materials using the automatic contact rule."""
+    world, index = wp.tid()
+    pair = generated_pairs[index]
+    geoms = wp.vec2i(pair_geom1[pair], pair_geom2[pair])
+    margin, gap, _dim, friction, solref, solreffriction, solimp, _mix = contact_params(
+        geom_condim,
+        geom_priority,
+        geom_solmix,
+        geom_solref,
+        geom_solimp,
+        geom_friction,
+        geom_margin,
+        geom_gap,
+        geoms,
+        world,
+    )
+    pair_solref[world, pair] = solref
+    pair_solreffriction[world, pair] = solreffriction
+    pair_solimp[world, pair] = solimp
+    pair_margin[world, pair] = margin
+    pair_gap[world, pair] = gap
+    pair_friction[world, pair] = friction
 
 
 @wp.kernel(enable_backward=False)
