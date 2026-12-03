@@ -81,8 +81,10 @@ def _scene_constraint_capacity(model: mujoco.MjModel, device_model: mujoco_warp.
     rows = _structural_constraint_rows(model)
     contacts = 0
     if not model.opt.disableflags & mujoco.mjtDisableBit.mjDSBL_CONTACT:
-        pairs = device_model.nxn_geom_pair_filtered.numpy()
-        for (first, second), (pair, _) in zip(pairs, device_model.nxn_pairid_filtered.numpy(), strict=True):
+        indices = device_model.nxn_filtered_index.numpy()
+        pairs = device_model.nxn_geom_pair.numpy()[indices]
+        pair_ids = device_model.nxn_pairid.numpy()[indices]
+        for (first, second), (pair, _) in zip(pairs, pair_ids, strict=True):
             points = _contact_points(model, int(first), int(second))
             if pair >= 0:
                 dimension = int(model.pair_dim[pair])
