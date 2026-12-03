@@ -7943,6 +7943,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         compiled_masks = None
         compiled_collision_type = None
         compiled_collision_affinity = None
+        if self._use_mujoco_contacts and not disable_contacts:
+            # Newton's explicit shape graph decides parent-child collisions.
+            spec.option.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_FILTERPARENT)
         restored_collision_pairs: list[tuple[int, int]] = []
         use_pair_filters = (
             self._use_mujoco_contacts
@@ -7951,9 +7954,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             and len(colliding_shapes) > NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT
         )
         if use_pair_filters:
-            # Newton's shape graph, not MuJoCo's implicit parent rule, decides
-            # which adjacent articulated bodies may collide.
-            spec.option.disableflags |= int(mujoco.mjtDisableBit.mjDSBL_FILTERPARENT)
             collision_layout = (
                 shape_layout.select(collision_slots)
                 if shape_layout is not None

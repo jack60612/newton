@@ -3401,6 +3401,15 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
         builder.add_articulation([root, joint])
         a = builder.add_shape_sphere(parent, radius=0.1)
         b = builder.add_shape_sphere(child, radius=0.1)
+        small_model = builder.finalize(device="cpu")
+        small_solver = SolverMuJoCo(small_model, use_mujoco_contacts=True, use_mujoco_cpu=True)
+        small_data = mujoco.MjData(small_solver.mj_model)
+        mujoco.mj_forward(small_solver.mj_model, small_data)
+        small_mapping = small_solver.mjc_geom_to_newton_shape.numpy()[0]
+        self.assertIn(
+            {a, b},
+            [{int(small_mapping[c.geom1]), int(small_mapping[c.geom2])} for c in small_data.contact[: small_data.ncon]],
+        )
         cfg = newton.ModelBuilder.ShapeConfig(collision_group=0)
         for i in range(255):
             builder.add_shape_sphere(
@@ -3566,6 +3575,10 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
             ]
             self.assertEqual(len(rows), 1)
             self.assertAlmostEqual(float(friction[rows[0], 0]), expected, places=6)
+        builder.add_shape_collision_filter_pair(int(shape_a[1]), int(shape_b[1]))
+        different = builder.finalize(device="cpu")
+        with self.assertRaisesRegex(ValueError, "collision filters differ in world"):
+            SolverMuJoCo(different, use_mujoco_contacts=True)
 
 
 class TestMuJoCoSolverGeomProperties(unittest.TestCase):
