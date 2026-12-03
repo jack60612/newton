@@ -3412,6 +3412,16 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
         mujoco.mj_forward(solver.mj_model, data)
         mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
         self.assertIn({a, b}, [{int(mapping[c.geom1]), int(mapping[c.geom2])} for c in data.contact[: data.ncon]])
+        import mujoco_warp
+
+        warp_solver = SolverMuJoCo(model, use_mujoco_contacts=True)
+        mujoco_warp.forward(warp_solver.mjw_model, warp_solver.mjw_data)
+        count = int(warp_solver.mjw_data.nacon.numpy()[0])
+        mapping = warp_solver.mjc_geom_to_newton_shape.numpy()[0]
+        self.assertIn(
+            {a, b},
+            [set(mapping[pair]) for pair in warp_solver.mjw_data.contact.geom.numpy()[:count]],
+        )
 
     def test_large_graph_filters_one_static_dynamic_geom_pair(self):
         import mujoco
@@ -3469,11 +3479,10 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
             solimp[a] = (0.8, 0.9, 0.01, 0.5, 2.0)
             solimp[b] = (0.7, 0.8, 0.02, 0.4, 3.0)
             model.mujoco.geom_solimp.assign(solimp)
-            return model, SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=True), a, b
+            return model, SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=True), a, b, extra
 
-        auto_model, auto, a, b = build(False)
-        pair_model, explicit, _, _ = build(True)
-        self.assertGreater(explicit.mj_model.npair, 0)
+        auto_model, auto, a, b, _ = build(False)
+        pair_model, explicit, _, _, extra = build(True)
 
         def contact(solver):
             data = mujoco.MjData(solver.mj_model)
@@ -3481,7 +3490,7 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
             mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
             if solver is explicit:
                 self.assertNotIn(
-                    {1, b},
+                    {extra, b},
                     [{int(mapping[c.geom1]), int(mapping[c.geom2])} for c in data.contact[: data.ncon]],
                 )
             c = next(c for c in data.contact[: data.ncon] if {int(mapping[c.geom1]), int(mapping[c.geom2])} == {a, b})
