@@ -3343,6 +3343,186 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
         self.assertTrue(np.all(solver.mj_model.geom_contype == 0))
         self.assertTrue(np.all(solver.mj_model.geom_conaffinity == 0))
 
+    @staticmethod
+    def _sparse_fallback_scene(shape_count, *, authored=True):
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        cfg = newton.ModelBuilder.ShapeConfig(mu=0.35, ke=3000.0, kd=75.0, margin=0.004, gap=0.002)
+        static = builder.add_shape_sphere(-1, radius=0.1, cfg=cfg)
+        first = builder.add_link(label="first")
+        welded = builder.add_link(label="welded")
+        second = builder.add_link(label="second")
+        fixed = builder.add_link(label="fixed")
+        builder.add_articulation(
+            [builder.add_joint_free(first), builder.add_joint_fixed(first, welded, collision_filter_parent=False)]
+        )
+        builder.add_articulation([builder.add_joint_free(second)])
+        builder.add_articulation([builder.add_joint_fixed(-1, fixed)])
+        a = [builder.add_shape_sphere(first, radius=0.1, cfg=cfg) for _ in range(3)]
+        w = [builder.add_shape_sphere(welded, radius=0.1, cfg=cfg) for _ in range(2)]
+        b = [builder.add_shape_sphere(second, radius=0.1, cfg=cfg) for _ in range(2)]
+        f = [builder.add_shape_sphere(fixed, radius=0.1, cfg=cfg) for _ in range(2)]
+        for pair in (
+            (a[0], b[0]),
+            (a[0], b[1]),
+            (a[1], b[0]),
+            (a[2], b[0]),
+            (static, a[0]),
+            (a[0], w[0]),
+            (static, f[0]),
+        ):
+            builder.add_shape_collision_filter_pair(*pair)
+        extra = None
+        while builder.shape_count < shape_count:
+            body = builder.add_link()
+            builder.add_articulation([builder.add_joint_free(body)])
+            shape = builder.add_shape_sphere(body, radius=0.1, cfg=cfg)
+            if extra is None:
+                extra = shape
+        authored_pairs = ((a[1], b[1]), (a[0], b[0]), (a[2], w[0]), (static, f[0]))
+        if authored:
+            for x, y in authored_pairs:
+                builder.add_custom_values(
+                    **{
+                        "mujoco:pair_world": -1,
+                        "mujoco:pair_geom1": x,
+                        "mujoco:pair_geom2": y,
+                        "mujoco:pair_condim": 3,
+                        "mujoco:pair_solref": wp.vec2(0.025, 1.0),
+                        "mujoco:pair_solreffriction": wp.vec2(0.02, 1.0),
+                        "mujoco:pair_solimp": vec5(0.9, 0.95, 0.001, 0.5, 2.0),
+                        "mujoco:pair_margin": 0.0,
+                        "mujoco:pair_gap": 0.0,
+                        "mujoco:pair_friction": vec5(0.73, 0.73, 0.02, 0.005, 0.005),
+                    }
+                )
+        return builder, (static, a, w, b, f, extra, authored_pairs if authored else ())
+
+    def _assert_sparse_native_graph(self, model, solver, authored_pairs):
+        """Compare every native geom pair, including weld, body and authored overrides."""
+        mj = solver.mj_model
+        mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+        ga, gb = np.triu_indices(mj.ngeom, 1)
+        sa, sb = mapping[ga], mapping[gb]
+        group = model.shape_collision_group.numpy()
+        g1, g2 = group[sa], group[sb]
+        allowed = (g1 != 0) & (g2 != 0)
+        allowed &= ((g1 > 0) & ((g1 == g2) | (g2 < 0))) | ((g1 < 0) & (g1 != g2))
+        allowed &= ~model.shape_collision_filter_mask(np.column_stack((sa, sb)))
+        ba, bb = mj.geom_bodyid[ga], mj.geom_bodyid[gb]
+        wa, wb = mj.body_weldid[ba], mj.body_weldid[bb]
+        native_eligible = (wa != wb) & ~((mj.body_dofnum[wa] == 0) & (mj.body_dofnum[wb] == 0))
+        allowed &= native_eligible
+        authored = {tuple(sorted(pair)) for pair in authored_pairs}
+        allowed |= np.array([tuple(sorted((int(a), int(b)))) in authored for a, b in zip(sa, sb, strict=True)])
+
+        masks = ((mj.geom_contype[ga] & mj.geom_conaffinity[gb]) != 0) | (
+            (mj.geom_contype[gb] & mj.geom_conaffinity[ga]) != 0
+        )
+        signatures = (np.minimum(ba, bb) << 16) + np.maximum(ba, bb)
+        actual = masks & native_eligible & ~np.isin(signatures, mj.exclude_signature)
+        native_pairs = {tuple(sorted((int(a), int(b)))) for a, b in zip(mj.pair_geom1, mj.pair_geom2, strict=True)}
+        actual |= np.array([(int(a), int(b)) in native_pairs for a, b in zip(ga, gb, strict=True)])
+        self.assertTrue(np.any(allowed))
+        self.assertTrue(np.any(~allowed))
+        np.testing.assert_array_equal(actual, allowed)
+        return {tuple(sorted((int(a), int(b)))) for a, b in zip(sa[allowed], sb[allowed], strict=True)}
+
+    def test_sparse_fallback_preserves_native_graph_and_materials(self):
+        """A failed bounded encoding uses exact exclusions at either side of the shape cap."""
+        import mujoco
+        import mujoco_warp
+
+        for shape_count in (40, 256, 257):
+            with self.subTest(shape_count=shape_count):
+                builder, (static, a, w, b, f, extra, authored) = self._sparse_fallback_scene(shape_count)
+                model = builder.finalize(device="cpu")
+                bounded = SolverMuJoCo._compile_newton_collision_masks(model, np.arange(shape_count))
+                self.assertFalse(bounded.exact)
+                self.assertEqual(bounded.skipped, shape_count > 256)
+                solver = SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=True)
+                expected = self._assert_sparse_native_graph(model, solver, authored)
+                mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+                generated = {
+                    tuple(
+                        sorted(
+                            (int(mapping[solver.mj_model.pair_geom1[i]]), int(mapping[solver.mj_model.pair_geom2[i]]))
+                        )
+                    )
+                    for i in solver._generated_pair_ids.numpy()
+                }
+                self.assertEqual(
+                    generated, {tuple(sorted(pair)) for pair in ((a[2], b[1]), (static, a[1]), (static, a[2]))}
+                )
+                for index in range(len(authored)):
+                    pair_id = mujoco.mj_name2id(
+                        solver.mj_model, mujoco.mjtObj.mjOBJ_PAIR, f"newton_authored_pair_{index}"
+                    )
+                    self.assertGreaterEqual(pair_id, 0)
+                    self.assertEqual(int(solver._mjc_pair_to_newton_pair.numpy()[0, pair_id]), index)
+
+                if shape_count != 40:
+                    continue
+
+                def contacts(solver=solver, mapping=mapping):
+                    data = mujoco.MjData(solver.mj_model)
+                    mujoco.mj_kinematics(solver.mj_model, data)
+                    mujoco.mj_collision(solver.mj_model, data)
+                    return {
+                        tuple(sorted((int(mapping[c.geom1]), int(mapping[c.geom2])))): c
+                        for c in data.contact[: data.ncon]
+                    }, data
+
+                contacts_before, data_before = contacts()
+                self.assertEqual(set(contacts_before), expected)
+                self.assertEqual(len(contacts_before), data_before.ncon)
+                self.assertNotIn(tuple(sorted((a[1], w[1]))), contacts_before)
+                self.assertNotIn(tuple(sorted((static, f[1]))), contacts_before)
+                self.assertIn(tuple(sorted((a[2], w[0]))), contacts_before)
+                self.assertIn(tuple(sorted((static, f[0]))), contacts_before)
+
+                def compare_materials(rows, a=a, b=b, extra=extra):
+                    generated_contact = rows[tuple(sorted((a[2], b[1])))]
+                    automatic_contact = rows[tuple(sorted((a[2], extra)))]
+                    for name in ("dim", "friction", "solref", "solimp", "includemargin"):
+                        np.testing.assert_allclose(
+                            getattr(generated_contact, name), getattr(automatic_contact, name), rtol=1e-5, atol=1e-7
+                        )
+                    self.assertAlmostEqual(float(rows[tuple(sorted((a[1], b[1])))].friction[0]), 0.73, places=6)
+
+                compare_materials(contacts_before)
+                mu = model.shape_material_mu.numpy()
+                mu[a[1]], mu[a[2]] = 0.9, 0.8
+                model.shape_material_mu.assign(mu)
+                ke = model.shape_material_ke.numpy()
+                ke[a[2]] *= 2.0
+                model.shape_material_ke.assign(ke)
+                solver.notify_model_changed(ModelFlags.SHAPE_PROPERTIES)
+                contacts_after, data_after = contacts()
+                self.assertEqual(set(contacts_after), expected)
+                self.assertEqual(len(contacts_after), data_after.ncon)
+                compare_materials(contacts_after)
+
+                warp_solver = SolverMuJoCo(model, use_mujoco_contacts=True)
+                self.assertEqual(self._assert_sparse_native_graph(model, warp_solver, authored), expected)
+                mujoco_warp.forward(warp_solver.mjw_model, warp_solver.mjw_data)
+                count = int(warp_solver.mjw_data.nacon.numpy()[0])
+                geom = warp_solver.mjw_data.contact.geom.numpy()[:count]
+                warp_mapping = warp_solver.mjc_geom_to_newton_shape.numpy()[0]
+                actual = {tuple(sorted(map(int, warp_mapping[pair]))) for pair in geom}
+                self.assertEqual(actual, expected)
+
+    def test_sparse_fallback_rejects_different_corresponding_world_filters(self):
+        template, (_, a, _, _, _, extra, _) = self._sparse_fallback_scene(40, authored=False)
+        builder = newton.ModelBuilder()
+        builder.add_world(template)
+        builder.add_world(template)
+        builder.add_shape_collision_filter_pair(template.shape_count + a[2], template.shape_count + extra)
+        with self.assertRaisesRegex(ValueError, "collision filters differ in world"):
+            SolverMuJoCo(
+                builder.finalize(device="cpu"), use_mujoco_contacts=True, use_mujoco_cpu=True, separate_worlds=True
+            )
+
     def test_exact_coloring_survives_bounded_mask_compiler_limits(self):
         """Keep exact native coloring at 32 colors and above the compiler's shape cap."""
         import mujoco

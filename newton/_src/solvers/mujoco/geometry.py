@@ -167,11 +167,6 @@ def compile_layout_collision_masks(model: Model, layout: ShapeLayout) -> Collisi
         max_shape_count=NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT if len(excluded) else None,
         max_excluded_pair_count=None,
     )
-    if not result.exact:
-        raise ValueError(
-            "The heterogeneous geom collision graph exceeds the MuJoCo mask compiler's capacity. "
-            "Simplify the collision filters or use use_mujoco_contacts=False."
-        )
     return result
 
 
@@ -196,7 +191,7 @@ def compile_layout_collision_exceptions(
     unique_groups, inverse = np.unique(slot_groups, return_inverse=True)
     result = compile_newton_collision_graph(np.repeat(unique_groups, 2), max_shape_count=None)
     if not result.exact:
-        raise ValueError("Newton collision groups cannot be represented exactly by MuJoCo masks.")
+        raise ValueError("Cannot represent Newton collision filters exactly: collision groups exceed MuJoCo masks.")
     contype = result.collision_type[2 * inverse]
     affinity = result.collision_affinity[2 * inverse]
     masks = CollisionGraphCompileResult(contype, affinity, result.bit_count, True, 0, False)

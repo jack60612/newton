@@ -7953,6 +7953,33 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             and not use_preserved_collision_masks
             and len(colliding_shapes) > NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT
         )
+        colored_masks = None
+        if not use_pair_filters:
+            if heterogeneous_geoms:
+                if self._use_mujoco_contacts and not disable_contacts:
+                    compiled_masks = compile_layout_collision_masks(model, shape_layout.select(collision_slots))
+                else:
+                    compiled_collision_type = np.ones(model.shape_count, dtype=np.uint32)
+                    compiled_collision_affinity = np.ones(model.shape_count, dtype=np.uint32)
+            elif not use_preserved_collision_masks:
+                compiled_masks = self._compile_newton_collision_masks(model, colliding_shapes)
+
+            if compiled_masks is not None and not compiled_masks.exact and self._use_mujoco_contacts:
+                if not heterogeneous_geoms:
+                    colored_masks = self._compile_exact_collision_color_masks(
+                        model, colliding_shapes, body_filters, static_body_filters
+                    )
+                if colored_masks is None:
+                    if disable_contacts:
+                        raise ValueError(
+                            "Cannot represent Newton collision filters exactly in MuJoCo masks "
+                            f"({len(colliding_shapes)} colliding shapes, {compiled_masks.bit_count} mask bits; "
+                            f"compiler skipped={compiled_masks.skipped}). "
+                            "No exact <=32-color encoding with native exclusions was found. "
+                            "Use authored masks with body-level exclusions or Newton-generated contacts."
+                        )
+                    use_pair_filters = True
+
         if use_pair_filters:
             collision_layout = (
                 shape_layout.select(collision_slots)
@@ -7969,29 +7996,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             )
             filtered_static_shapes = {shape for shape, _ in static_body_filters}
             use_preserved_collision_masks = False
-        elif heterogeneous_geoms:
-            if self._use_mujoco_contacts and not disable_contacts:
-                compiled_masks = compile_layout_collision_masks(model, shape_layout.select(collision_slots))
-            else:
-                compiled_collision_type = np.ones(model.shape_count, dtype=np.uint32)
-                compiled_collision_affinity = np.ones(model.shape_count, dtype=np.uint32)
-        elif not use_preserved_collision_masks:
-            compiled_masks = self._compile_newton_collision_masks(model, colliding_shapes)
         if compiled_masks is not None:
-            colored_masks = None
-            if not compiled_masks.exact and self._use_mujoco_contacts:
-                if not heterogeneous_geoms:
-                    colored_masks = self._compile_exact_collision_color_masks(
-                        model, colliding_shapes, body_filters, static_body_filters
-                    )
-                if colored_masks is None:
-                    raise ValueError(
-                        "Cannot represent Newton collision filters exactly in MuJoCo masks "
-                        f"({len(colliding_shapes)} colliding shapes, {compiled_masks.bit_count} mask bits; "
-                        f"compiler skipped={compiled_masks.skipped}). "
-                        "No exact <=32-color encoding with native exclusions was found. "
-                        "Use authored masks with body-level exclusions or Newton-generated contacts."
-                    )
             compiled_collision_type = np.zeros(model.shape_count, dtype=np.uint32)
             compiled_collision_affinity = np.zeros(model.shape_count, dtype=np.uint32)
             if compiled_masks.exact:
@@ -9208,8 +9213,29 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 for world, a, b in zip(pair_world, pair_geom1, pair_geom2, strict=True)
                 if int(world) == first_world or int(world) < 0
             }
+        # Explicit MuJoCo pairs bypass automatic weld and immovable-body
+        # filtering. Generated pairs must not enable contacts that automatic
+        # masks would suppress; independently authored pairs still override it.
+        shape_owners = model.shape_body.numpy() if restored_collision_pairs else None
+        weld_roots = {}
+
+        def contact_weld(shape: int) -> tuple[str, bool]:
+            owner = int(shape_owners[shape])
+            body = static_shape_bodies.get(shape, mj_bodies[0]) if owner < 0 else mj_bodies[body_mapping[owner]]
+            root = weld_roots.get(body.name)
+            if root is None:
+                current = body
+                while current.parent is not None and not current.joints and not current.mocap:
+                    current = current.parent
+                root = (current.name, bool(current.joints))
+                weld_roots[body.name] = root
+            return root
+
         for shape_a, shape_b in restored_collision_pairs:
             if tuple(sorted((shape_a, shape_b))) in authored_pairs:
+                continue
+            weld_a, weld_b = contact_weld(shape_a), contact_weld(shape_b)
+            if weld_a[0] == weld_b[0] or not (weld_a[1] or weld_b[1]):
                 continue
             name = f"newton_filter_pair_{len(generated_pair_names)}"
             spec.add_pair(name=name, geomname1=shape_mapping[shape_a], geomname2=shape_mapping[shape_b])
