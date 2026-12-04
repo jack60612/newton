@@ -460,7 +460,7 @@ class TestImportMjcfBasic(unittest.TestCase):
                 self.assertEqual(solver.mj_data.ncon, native_data.ncon)
 
     def test_equality_welds_do_not_join_weld_groups(self):
-        """MJCF equality welds become loop joints: they keep their direct pair but do not weld groups (#4693)."""
+        """MJCF equality welds do not filter their endpoints or join their welded body groups."""
         mjcf = """
 <mujoco>
   <worldbody>
@@ -488,8 +488,40 @@ class TestImportMjcfBasic(unittest.TestCase):
         shape = {label.rsplit("/", 1)[-1]: i for i, label in enumerate(builder.shape_label)}
         pair = lambda x, y: (min(shape[x], shape[y]), max(shape[x], shape[y]))  # noqa: E731
         pairs = set(builder.finalize(device="cpu").shape_collision_filter_pairs)
-        # each tip is filtered against its hand through the shapeless palm; the welded tips are a direct pair
-        self.assertEqual(pairs, {pair("a", "a_tip"), pair("b", "b_tip"), pair("a_tip", "b_tip")})
+        # Each tip is filtered against its hand through the shapeless palm.
+        self.assertEqual(pairs, {pair("a", "a_tip"), pair("b", "b_tip")})
+
+    @requires(*MUJOCO_MODULES)
+    def test_mjcf_body_equalities_preserve_contacts_after_release(self):
+        """CONNECT and WELD equalities do not suppress their bodies' native contacts."""
+        import mujoco
+
+        for equality in ("weld", "connect"):
+            anchor = 'anchor="0 0 0"' if equality == "connect" else ""
+            mjcf = f"""
+<mujoco><worldbody>
+  <body name="a"><freejoint/><geom type="sphere" size=".1" mass="1"/></body>
+  <body name="b" pos=".05 0 0"><freejoint/><geom type="sphere" size=".1" mass="1"/></body>
+</worldbody><equality><{equality} body1="a" body2="b" {anchor}/></equality></mujoco>
+"""
+            source = mujoco.MjModel.from_xml_string(mjcf)
+            source_data = mujoco.MjData(source)
+            for convert in (False, True):
+                with self.subTest(equality=equality, convert=convert):
+                    builder = newton.ModelBuilder()
+                    SolverMuJoCo.register_custom_attributes(builder)
+                    builder.add_mjcf(mjcf, enable_self_collisions=True, convert_mjc_equality_constraints=convert)
+                    solver = SolverMuJoCo(builder.finalize(device="cpu"), use_mujoco_cpu=True)
+                    data = mujoco.MjData(solver.mj_model)
+                    eq_ids = np.flatnonzero(solver.mjc_eq_to_newton_eq.numpy()[0] >= 0)
+                    self.assertEqual(len(eq_ids), 1)
+                    for active in (True, False):
+                        source_data.eq_active[:] = active
+                        data.eq_active[eq_ids] = active
+                        mujoco.mj_forward(source, source_data)
+                        mujoco.mj_forward(solver.mj_model, data)
+                        self.assertEqual(source_data.ncon, 1)
+                        self.assertEqual(data.ncon, source_data.ncon)
 
     def test_geom_friction_replaces_the_friction_pair(self):
         """An MJCF geom friction is one coefficient: it sets mu and mu_static together, and the builder's

@@ -10581,6 +10581,116 @@ def Xform "Articulation" (
         self.assertEqual(model.mujoco.equality_constraint_count, 1)
         self.assertFalse(bool(model.mujoco.equality_constraint_enabled.numpy()[0]))
 
+    @requires("pxr.Usd", *MUJOCO_MODULES)
+    def test_mjc_equality_collision_filters_survive_release(self):
+        """A releasable equality preserves joint and explicit shape contact choices."""
+        import mujoco
+        from pxr import Gf, Sdf, Usd, UsdGeom, UsdPhysics
+
+        for equality in ("weld", "connect"):
+            for convert in (False, True):
+                for collision_enabled, filtered_pair in ((True, False), (True, True), (False, False)):
+                    with self.subTest(
+                        equality=equality,
+                        convert=convert,
+                        collision_enabled=collision_enabled,
+                        filtered_pair=filtered_pair,
+                    ):
+                        stage = Usd.Stage.CreateInMemory()
+                        UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
+                        UsdGeom.SetStageMetersPerUnit(stage, 1.0)
+                        UsdPhysics.Scene.Define(stage, "/physicsScene")
+                        root = UsdGeom.Xform.Define(stage, "/World")
+                        stage.SetDefaultPrim(root.GetPrim())
+                        shapes = {}
+                        bodies = {}
+                        for name, x in (("a", 0.0), ("b", 0.05)):
+                            body = UsdGeom.Xform.Define(stage, f"/World/{name}")
+                            body.AddTranslateOp().Set(Gf.Vec3d(x, 0.0, 0.0))
+                            UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                            UsdPhysics.MassAPI.Apply(body.GetPrim()).CreateMassAttr(1.0)
+                            bodies[name] = body
+                            for index in range(2):
+                                sphere = UsdGeom.Sphere.Define(stage, f"/World/{name}/s{index}")
+                                sphere.CreateRadiusAttr(0.1)
+                                UsdPhysics.CollisionAPI.Apply(sphere.GetPrim())
+                                shapes[f"{name}{index}"] = sphere
+                        if filtered_pair:
+                            UsdPhysics.FilteredPairsAPI.Apply(
+                                shapes["a0"].GetPrim()
+                            ).CreateFilteredPairsRel().SetTargets([shapes["b0"].GetPath()])
+                        joint_type = UsdPhysics.FixedJoint if equality == "weld" else UsdPhysics.SphericalJoint
+                        joint = joint_type.Define(stage, "/World/Equality")
+                        joint.CreateBody0Rel().SetTargets([bodies["a"].GetPath()])
+                        joint.CreateBody1Rel().SetTargets([bodies["b"].GetPath()])
+                        joint.CreateExcludeFromArticulationAttr(True)
+                        joint.CreateCollisionEnabledAttr(collision_enabled)
+                        schema = "MjcEqualityWeldAPI" if equality == "weld" else "MjcEqualityConnectAPI"
+                        joint.GetPrim().SetMetadata("apiSchemas", Sdf.TokenListOp.Create(prependedItems=[schema]))
+
+                        builder = newton.ModelBuilder()
+                        SolverMuJoCo.register_custom_attributes(builder)
+                        result = builder.add_usd(
+                            stage,
+                            enable_self_collisions=True,
+                            load_visual_shapes=False,
+                            convert_mjc_equality_constraints=convert,
+                        )
+                        model = builder.finalize(device="cpu")
+                        shape_names = {
+                            result["path_shape_map"][shape.GetPath().pathString]: name for name, shape in shapes.items()
+                        }
+                        solver = SolverMuJoCo(model, use_mujoco_contacts=True, use_mujoco_cpu=True)
+                        mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+                        eq_ids = np.flatnonzero(solver.mjc_eq_to_newton_eq.numpy()[0] >= 0)
+                        self.assertEqual(len(eq_ids), 1)
+
+                        mask = (
+                            (
+                                'contype="1" conaffinity="0"',
+                                'contype="2" conaffinity="0"',
+                                'contype="0" conaffinity="2"',
+                                'contype="0" conaffinity="3"',
+                            )
+                            if filtered_pair
+                            else ("", "", "", "")
+                        )
+                        exclude = '<contact><exclude body1="a" body2="b"/></contact>' if not collision_enabled else ""
+                        anchor = 'anchor="0 0 0"' if equality == "connect" else ""
+                        xml = f"""
+                            <mujoco><default><geom type="sphere" size=".1" mass="1"/></default>
+                            <worldbody>
+                              <body name="a"><freejoint/><geom name="a0" {mask[0]}/><geom name="a1" {mask[1]}/></body>
+                              <body name="b" pos=".05 0 0"><freejoint/>
+                                <geom name="b0" {mask[2]}/><geom name="b1" {mask[3]}/></body>
+                            </worldbody>{exclude}<equality>
+                              <{equality} body1="a" body2="b" {anchor}/>
+                            </equality></mujoco>
+                        """
+                        source = mujoco.MjModel.from_xml_string(xml)
+                        source_data = mujoco.MjData(source)
+                        converted_data = mujoco.MjData(solver.mj_model)
+                        for active in (True, False):
+                            source_data.eq_active[:] = active
+                            converted_data.eq_active[eq_ids] = active
+                            mujoco.mj_forward(source, source_data)
+                            mujoco.mj_forward(solver.mj_model, converted_data)
+                            expected = {
+                                frozenset(
+                                    (
+                                        mujoco.mj_id2name(source, mujoco.mjtObj.mjOBJ_GEOM, c.geom1),
+                                        mujoco.mj_id2name(source, mujoco.mjtObj.mjOBJ_GEOM, c.geom2),
+                                    )
+                                )
+                                for c in source_data.contact[: source_data.ncon]
+                            }
+                            actual = {
+                                frozenset((shape_names[int(mapping[c.geom1])], shape_names[int(mapping[c.geom2])]))
+                                for c in converted_data.contact[: converted_data.ncon]
+                            }
+                            self.assertEqual(len(expected), 0 if not collision_enabled else 3 if filtered_pair else 4)
+                            self.assertEqual(actual, expected)
+
     @requires("pxr.Usd")
     def test_mjc_equality_weld_parsing(self):
         """Test that MjcEqualityWeldAPI on a fixed joint is parsed as a weld equality constraint."""

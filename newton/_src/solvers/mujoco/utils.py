@@ -158,6 +158,7 @@ def mjc_add_equality_loop_joint(
     enabled: bool,
     custom_attrs: dict[str, Any],
     world_xform: wp.transform | None = None,
+    collision_filter_parent: bool = False,
 ) -> tuple[int, int]:
     """Add a Newton loop joint and its authoritative MuJoCo equality row.
 
@@ -197,6 +198,7 @@ def mjc_add_equality_loop_joint(
         parent_xform=parent_xform,
         child_xform=child_xform,
         label=label,
+        collision_filter_parent=collision_filter_parent,
         enabled=enabled,
     )
     # For WELD, torquescale (beyond choosing BALL or FIXED) and the solref/solimp softness remain on the

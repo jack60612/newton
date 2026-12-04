@@ -38,7 +38,7 @@ class TestMuJoCoSceneSizing(unittest.TestCase):
         self.assertEqual(_contact_points(model, 1, 2), 0)
         with wp.ScopedDevice("cpu"):
             device_model = mujoco_warp.put_model(model)
-            candidates = len(device_model.nxn_geom_pair_filtered.numpy())
+            candidates = len(device_model.nxn_filtered_index.numpy())
             self.assertGreater(candidates, 0)
             rows, contacts = _scene_constraint_capacity(model, device_model)
             self.assertEqual(rows, 1)
@@ -124,6 +124,76 @@ class TestMuJoCoSceneSizing(unittest.TestCase):
             solver = SolverMuJoCo(model, njmax=17, nconmax=19)
         self.assertEqual(solver.mjw_data.njmax, 17)
         self.assertEqual(solver.mjw_data.naconmax, 19)
+
+    def test_newton_workspace_cannot_exceed_constraint_capacity(self):
+        """Invalid row workspace requests fail instead of silently changing capacity."""
+        builder = newton.ModelBuilder()
+        body = builder.add_body()
+        builder.add_shape_sphere(body, radius=0.1)
+        model = builder.finalize(device="cpu")
+        with self.assertRaisesRegex(ValueError, "newton_row_capacity"):
+            SolverMuJoCo(model, njmax=4, newton_row_capacity=5)
+
+    def test_newton_workspace_overflow_is_reported_and_cleared_after_reset(self):
+        """A refused row solve is visible, and a selected-world reset permits a clean step."""
+        from mujoco_warp._src.sparse_newton_cusolver import use_row_newton
+
+        bodies = []
+        for i in range(1024):
+            geom = '<geom type="sphere" size=".05" pos=".15 0 0" condim="3"/>' if i < 2 else ""
+            bodies.append(
+                f'<body pos="{0.4 * i} 0 .045">'
+                '<inertial pos=".15 0 0" mass="1" diaginertia=".02 .02 .02"/>'
+                f'<joint name="j{i}" type="hinge" axis="0 1 0" damping=".1" armature=".01"/>'
+                f"{geom}</body>"
+            )
+        xml = (
+            '<mujoco><worldbody><geom type="plane" size="1000 1000 .1"/>'
+            + "".join(bodies)
+            + '</worldbody><tendon><fixed damping=".4"><joint joint="j0" coef="1"/>'
+            '<joint joint="j1" coef="-.7"/></fixed></tendon></mujoco>'
+        )
+        template = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(template)
+        template.add_mjcf(xml)
+        builder = newton.ModelBuilder()
+        SolverMuJoCo.register_custom_attributes(builder)
+        builder.add_world(template)
+        model = builder.finalize(device="cpu")
+        solver = SolverMuJoCo(
+            model,
+            solver="newton",
+            integrator="discrete",
+            cone="elliptic",
+            jacobian="sparse",
+            tolerance=1e-8,
+            iterations=500,
+            njmax=16,
+            njmax_nnz=128,
+            nconmax=4,
+            newton_row_capacity=5,
+        )
+        self.assertTrue(use_row_newton(solver.mjw_model, solver.mjw_data))
+        state, output = model.state(), model.state()
+        observables = solver.observables({solver.ObservableKind.OVERFLOW})
+        solver.step(state, output, model.control(), None, 0.002, observables=observables)
+        flag = int(mujoco_warp.OverflowType.NEWTON_ROWS)
+        self.assertEqual(int(solver.mjw_data.nefc.numpy()[0]), 6)
+        self.assertTrue(int(observables.overflow.numpy()[0]) & flag)
+        self.assertTrue(int(solver.mjw_data.overflow.numpy()[0]) & flag)
+        self.assertEqual(int(solver.mjw_data.solver_niter.numpy()[0]), 0)
+
+        solver.reset(state, world_mask=wp.array([True, False], dtype=wp.bool, device="cpu"))
+        q = state.joint_q.numpy()
+        starts = model.joint_q_start.numpy()
+        for name in ("j0", "j1"):
+            joint = next(i for i, label in enumerate(model.joint_label) if label.rsplit("/", 1)[-1] == name)
+            q[starts[joint]] = -0.2
+        state.joint_q.assign(q)
+        solver.step(state, output, model.control(), None, 0.002, observables=observables)
+        self.assertEqual(int(solver.mjw_data.nefc.numpy()[0]), 0)
+        self.assertEqual(int(solver.mjw_data.overflow.numpy()[0]), 0)
+        self.assertEqual(int(observables.overflow.numpy()[0]), 0)
 
     def test_zero_constraint_scene_keeps_pinned_integrator_path(self):
         model = mujoco.MjModel.from_xml_string("""

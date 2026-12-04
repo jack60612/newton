@@ -2924,6 +2924,7 @@ def parse_usd(
             joint_path: str,
             enabled: bool,
             custom_attrs: dict[str, Any],
+            collision_filter_parent: bool,
         ) -> None:
             try:
                 # A world-side weld anchor or relpose is in stage coordinates, which incoming_world_xform places.
@@ -2939,6 +2940,7 @@ def parse_usd(
                     enabled,
                     custom_attrs,
                     world_xform=incoming_world_xform,
+                    collision_filter_parent=collision_filter_parent,
                 )
             except ValueError:
                 warnings.warn(
@@ -2949,6 +2951,17 @@ def parse_usd(
                 return
 
             path_joint_map[joint_path] = joint_idx
+
+        def filter_equality_bodies(body0: int, body1: int) -> None:
+            """Apply a USD joint's explicit body filter without an imported loop joint."""
+            if body0 < 0 or body1 < 0:
+                return
+            for shape0 in builder.body_shapes[body0]:
+                if not builder._shape_filters_parent(shape0):
+                    continue
+                for shape1 in builder.body_shapes[body1]:
+                    if builder._shape_filters_parent(shape1):
+                        builder.add_shape_collision_filter_pair(shape0, shape1)
 
         def world_joint_pose(joint_prim: Usd.Prim, target_path: str, side: int) -> wp.transform:
             local_pos = wp.vec3(*joint_prim.GetAttribute(f"physics:localPos{side}").Get())
@@ -3000,6 +3013,7 @@ def parse_usd(
 
                 body0_idx, site0_local_pos = body0_info
                 body1_idx, site1_local_pos = body1_info
+                collision_filter_parent = body0_idx >= 0 and body1_idx >= 0 and not joint_desc.collisionEnabled
                 target0 = _get_first_target(joint_prim, "physics:body0")
                 target1 = _get_first_target(joint_prim, "physics:body1")
 
@@ -3030,8 +3044,11 @@ def parse_usd(
                             joint_path,
                             enabled,
                             eq_custom_attrs,
+                            collision_filter_parent,
                         )
                     else:
+                        if collision_filter_parent:
+                            filter_equality_bodies(body0_idx, body1_idx)
                         _add_equality_constraint(
                             builder,
                             constraint_type=EqType.CONNECT,
@@ -3080,8 +3097,11 @@ def parse_usd(
                             joint_path,
                             enabled,
                             eq_custom_attrs,
+                            collision_filter_parent,
                         )
                     else:
+                        if collision_filter_parent:
+                            filter_equality_bodies(body0_idx, body1_idx)
                         _add_equality_constraint(
                             builder,
                             constraint_type=EqType.WELD,

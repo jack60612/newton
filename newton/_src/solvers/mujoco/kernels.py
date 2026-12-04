@@ -69,6 +69,12 @@ def _import_contact_force_fn():
     return contact_force_fn
 
 
+def _import_contact_material_fn():
+    from mujoco_warp._src.collision_core import contact_material_params
+
+    return contact_material_params
+
+
 # Custom vector types
 vec10 = wp.types.vector(length=10, dtype=wp.float32)
 vec12 = wp.types.vector(length=12, dtype=wp.float32)
@@ -3589,6 +3595,68 @@ def update_pair_properties_kernel(
 
     if pair_friction_in:
         pair_friction_out[world, mjc_pair] = pair_friction_in[newton_pair]
+
+
+def create_update_derived_pair_properties_kernel():
+    """Create the refresh kernel without importing MuJoCo-Warp at module load."""
+
+    @wp.kernel(module="unique")
+    def update_derived_pair_properties_kernel(
+        generated_pairs: wp.array[int],
+        pair_geom1: wp.array[int],
+        pair_geom2: wp.array[int],
+        geom_condim: wp.array[int],
+        geom_priority: wp.array[int],
+        geom_solmix: wp.array2d[float],
+        geom_solref: wp.array2d[wp.vec2],
+        geom_solimp: wp.array2d[vec5],
+        geom_friction: wp.array2d[wp.vec3],
+        geom_adhesion: wp.array2d[float],
+        geom_margin: wp.array2d[float],
+        geom_gap: wp.array2d[float],
+        pair_dim: wp.array[int],
+        pair_solref: wp.array2d[wp.vec2],
+        pair_solreffriction: wp.array2d[wp.vec2],
+        pair_solimp: wp.array2d[vec5],
+        pair_adhesion: wp.array2d[float],
+        pair_friction: wp.array2d[vec5],
+        pair_margin: wp.array2d[float],
+        pair_gap: wp.array2d[float],
+    ):
+        world, index = wp.tid()
+        pair = generated_pairs[index]
+        geoms = wp.vec2i(pair_geom1[pair], pair_geom2[pair])
+        _dim, friction, solref, solreffriction, solimp, adhesion = wp.static(_import_contact_material_fn())(
+            geom_condim,
+            geom_priority,
+            geom_solmix,
+            geom_solref,
+            geom_solimp,
+            geom_friction,
+            geom_adhesion,
+            pair_dim,
+            pair_solref,
+            pair_solreffriction,
+            pair_solimp,
+            pair_adhesion,
+            pair_friction,
+            geoms,
+            -1,
+            world,
+        )
+        pair_solref[world, pair] = solref
+        pair_solreffriction[world, pair] = solreffriction
+        pair_solimp[world, pair] = solimp
+        pair_adhesion[world, pair] = adhesion
+        pair_friction[world, pair] = friction
+        pair_margin[world, pair] = (
+            geom_margin[world % geom_margin.shape[0], geoms[0]] + geom_margin[world % geom_margin.shape[0], geoms[1]]
+        )
+        pair_gap[world, pair] = (
+            geom_gap[world % geom_gap.shape[0], geoms[0]] + geom_gap[world % geom_gap.shape[0], geoms[1]]
+        )
+
+    return update_derived_pair_properties_kernel
 
 
 @wp.kernel(enable_backward=False)
