@@ -2850,6 +2850,12 @@ def parse_usd(
 
                 body0_idx, site0_local_pos = body0_info
                 body1_idx, site1_local_pos = body1_info
+                filter_native_bodies = (
+                    -1 not in (body0_idx, body1_idx)
+                    and body0_idx != body1_idx
+                    and _joints._collision_enabled_authored(joint_prim)
+                    and not joint_desc.collisionEnabled
+                )
                 target0 = _get_first_target(joint_prim, "physics:body0")
                 target1 = _get_first_target(joint_prim, "physics:body1")
 
@@ -2884,6 +2890,8 @@ def parse_usd(
                             joint_desc,
                         )
                     else:
+                        if filter_native_bodies:
+                            builder.add_body_collision_filter_pair(body0_idx, body1_idx)
                         _add_equality_constraint(
                             builder,
                             constraint_type=EqType.CONNECT,
@@ -2936,6 +2944,8 @@ def parse_usd(
                             joint_desc,
                         )
                     else:
+                        if filter_native_bodies:
+                            builder.add_body_collision_filter_pair(body0_idx, body1_idx)
                         _add_equality_constraint(
                             builder,
                             constraint_type=EqType.WELD,
@@ -2948,14 +2958,6 @@ def parse_usd(
                             enabled=enabled,
                             custom_attributes=eq_custom_attrs,
                         )
-                if (
-                    not convert_mjc_equality_constraints
-                    and -1 not in (body0_idx, body1_idx)
-                    and body0_idx != body1_idx
-                    and _joints._collision_enabled_authored(joint_prim)
-                    and not joint_desc.collisionEnabled
-                ):
-                    builder.add_body_collision_filter_pair(body0_idx, body1_idx)
                 continue
 
             if is_eq_joint:
