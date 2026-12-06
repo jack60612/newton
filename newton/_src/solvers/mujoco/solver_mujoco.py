@@ -6050,6 +6050,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     write_joints=write_joints,
                     write_particles=write_particles,
                     update_body_state=update_body_state,
+                    skip_if_asleep=True,
                 )
         self._step += 1
 
@@ -7645,6 +7646,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         write_joints: bool = True,
         write_particles: bool = True,
         update_body_state: bool = True,
+        *,
+        skip_if_asleep: bool = False,
     ):
         """Update a Newton state from MuJoCo coordinates and kinematics.
 
@@ -7684,7 +7687,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             and isinstance(observables, self.Observables)
             and observables.is_requested(self.ObservableKind.QACC_SMOOTH)
         ):
-            # Convert with the input state before the readback below, which may overwrite it in place.
+            # Convert before readback overwrites the input state in place.
             wp.launch(
                 convert_qacc_from_mj_kernel,
                 dim=(nworld, joints_per_world),
@@ -7708,54 +7711,70 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 outputs=[observables.qacc_smooth],
                 device=model.device,
             )
-        if write_joints:
-            mujoco_attrs = getattr(model, "mujoco", None)
-            dof_ref = getattr(mujoco_attrs, "dof_ref", None) if mujoco_attrs is not None else None
-            wp.launch(
-                convert_mj_coords_to_warp_kernel,
-                dim=(nworld, joints_per_world),
-                inputs=[
-                    qpos,
-                    qvel,
-                    joints_per_world,
-                    model.joint_type,
-                    model.joint_q_start,
-                    model.joint_qd_start,
-                    model.joint_dof_dim,
-                    model.joint_child,
-                    model.joint_X_p,
-                    model.joint_X_c,
-                    model.body_com,
-                    dof_ref,
-                    model.body_flags,
-                    state_prev.joint_q,
-                    state_prev.joint_qd,
-                    self.mj_q_start,
-                    self.mj_qd_start,
-                ],
-                outputs=[state.joint_q, state.joint_qd],
-                device=model.device,
-            )
-        if self._particle_qpos_adr.shape[0] and (write_particles or self._any_pinned):
-            wp.launch(
-                convert_mj_particles_to_warp_kernel,
-                dim=(nworld, self._particle_qpos_adr.shape[0]),
-                inputs=[
-                    qpos,
-                    qvel,
-                    self._particle_q0,
-                    self._particle_qpos_adr,
-                    self._particle_qvel_adr,
-                    state_prev.particle_q,
-                    state_prev.particle_qd,
-                    not write_particles,
-                ],
-                outputs=[state.particle_q, state.particle_qd],
-                device=model.device,
-            )
 
-        if update_body_state:
-            eval_fk(model, state.joint_q, state.joint_qd, state)
+        def _sync_state():
+            if write_joints:
+                mujoco_attrs = getattr(model, "mujoco", None)
+                dof_ref = getattr(mujoco_attrs, "dof_ref", None) if mujoco_attrs is not None else None
+                wp.launch(
+                    convert_mj_coords_to_warp_kernel,
+                    dim=(nworld, joints_per_world),
+                    inputs=[
+                        qpos,
+                        qvel,
+                        joints_per_world,
+                        model.joint_type,
+                        model.joint_q_start,
+                        model.joint_qd_start,
+                        model.joint_dof_dim,
+                        model.joint_child,
+                        model.joint_X_p,
+                        model.joint_X_c,
+                        model.body_com,
+                        dof_ref,
+                        model.body_flags,
+                        state_prev.joint_q,
+                        state_prev.joint_qd,
+                        self.mj_q_start,
+                        self.mj_qd_start,
+                    ],
+                    outputs=[state.joint_q, state.joint_qd],
+                    device=model.device,
+                )
+            if self._particle_qpos_adr.shape[0] and (write_particles or self._any_pinned):
+                wp.launch(
+                    convert_mj_particles_to_warp_kernel,
+                    dim=(nworld, self._particle_qpos_adr.shape[0]),
+                    inputs=[
+                        qpos,
+                        qvel,
+                        self._particle_q0,
+                        self._particle_qpos_adr,
+                        self._particle_qvel_adr,
+                        state_prev.particle_q,
+                        state_prev.particle_qd,
+                        not write_particles,
+                    ],
+                    outputs=[state.particle_q, state.particle_qd],
+                    device=model.device,
+                )
+            if update_body_state:
+                eval_fk(model, state.joint_q, state.joint_qd, state)
+
+        if (
+            skip_if_asleep
+            and is_mjwarp
+            and self.enable_sleeping
+            and nworld == 1
+            and state is state_prev
+            and observables is None
+            and self.mjw_model is not None
+            and self.mjw_model.nmocap == 0
+            and self.mjw_model.opt.graph_conditional
+        ):
+            wp.capture_if(mj_data.ntree_awake, on_true=_sync_state)
+        else:
+            _sync_state()
 
         if is_mjwarp:
             self._update_body_observables(model, state, mj_data, observables)
@@ -9693,6 +9712,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         num_dofs = 0
         num_qpos = 0
         num_mjc_joints = 0
+        # C MuJoCo 4.0.1 rejects sleep="allowed" on trees connected to stiff/damped tendons even
+        # when integrator=="discrete", although mujoco_warp's DISCRETE sleep.wake_tendon and
+        # island discovery handle metric tendon couplings natively. Defer ALLOWED/INIT policies
+        # on GPU DISCRETE models and apply them to tree_sleep_policy before put_model.
+        defer_discrete_sleep_allowed = (
+            not self.use_mujoco_cpu and self.enable_sleeping and integrator == mujoco.mjtIntegrator.mjINT_DISCRETE
+        )
+        deferred_discrete_sleep_bodies: list[tuple[str, int]] = []
 
         def add_body_from_joint(j: int, *, mocap: bool | None):
             parent, child = int(joint_parent[j]), int(joint_child[j])
@@ -9735,7 +9762,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if body_gravcomp is not None and body_gravcomp[child] != 0.0:
                 body_kwargs["gravcomp"] = float(body_gravcomp[child])
             if body_sleep_policy is not None and body_sleep_policy[child] != self.SleepPolicy.AUTO:
-                body_kwargs["sleep"] = int(body_sleep_policy[child])
+                pol = int(body_sleep_policy[child])
+                if defer_discrete_sleep_allowed and pol in (int(self.SleepPolicy.ALLOWED), int(self.SleepPolicy.INIT)):
+                    deferred_discrete_sleep_bodies.append((name, pol))
+                else:
+                    body_kwargs["sleep"] = pol
             if mass > 0.0:
                 body_kwargs["mass"] = mass
                 body_kwargs["ipos"] = body_com[child, :]
@@ -10945,6 +10976,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         with wp.ScopedDevice(model.device):
             # create the MuJoCo Warp model
             sleep_policies = self.mj_model.tree_sleep_policy.copy()
+            if deferred_discrete_sleep_bodies:
+                for bname, pol in deferred_discrete_sleep_bodies:
+                    bid = mujoco.mj_name2id(self.mj_model, mujoco.mjtObj.mjOBJ_BODY, bname)
+                    if bid >= 0:
+                        tid = int(self.mj_model.body_treeid[bid])
+                        if tid >= 0 and self.mj_model.tree_sleep_policy[tid] != mujoco.mjtSleepPolicy.mjSLEEP_NEVER:
+                            self.mj_model.tree_sleep_policy[tid] = pol
             policy_never = self.mj_model.tree_sleep_policy == mujoco.mjtSleepPolicy.mjSLEEP_NEVER
             policy_allowed = self.mj_model.tree_sleep_policy == mujoco.mjtSleepPolicy.mjSLEEP_ALLOWED
             policy_init = self.mj_model.tree_sleep_policy == mujoco.mjtSleepPolicy.mjSLEEP_INIT
