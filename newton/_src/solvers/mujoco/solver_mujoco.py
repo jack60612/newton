@@ -10013,6 +10013,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if nmocap > 0:
                 mocap_to_newton_jnt_template = np.full(nmocap, -1, dtype=np.int32)
                 body_mocapid = self.mj_model.body_mocapid
+                child_to_joint: dict[int, int] = {}
+                for j in range(joints_per_world):
+                    child_to_joint.setdefault(int(joint_child[j]), j)
                 for mjc_body in range(nbody):
                     mocap_idx = body_mocapid[mjc_body]
                     if mocap_idx < 0:
@@ -10021,10 +10024,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     if newton_body < 0:
                         continue
                     newton_body_template = newton_body % bodies_per_world
-                    for j in range(joints_per_world):
-                        if joint_child[j] == newton_body_template:
-                            mocap_to_newton_jnt_template[mocap_idx] = j
-                            break
+                    j_hit = child_to_joint.get(int(newton_body_template))
+                    if j_hit is not None:
+                        mocap_to_newton_jnt_template[mocap_idx] = j_hit
                 mapped = mocap_to_newton_jnt_template >= 0
                 jnt_mocap[mocap_to_newton_jnt_template[mapped]] = np.flatnonzero(mapped)
                 mjc_mocap_to_newton_jnt_np = self._tile_world_mapping(
@@ -10061,18 +10063,21 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # Create mjc_jnt_to_newton_jnt: MuJoCo[world, joint] -> Newton joint index
             # selected_joints[idx] is the Newton template joint index
             jnt_to_newton_jnt_template = np.full(njnt, -1, dtype=np.int32)
-            # Invert dof_to_mjc_joint to get mjc_jnt -> template_dof, then find the joint
-            for template_dof, mjc_jnt in enumerate(dof_to_mjc_joint):
-                if mjc_jnt >= 0:
-                    # Find which Newton template joint contains this DOF
-                    # This is the first DOF of the joint, so we can search for it
-                    for _ji, j in enumerate(selected_joints):
-                        j_dof_start = joint_qd_start[j] % dofs_per_world
-                        j_lin_count, j_ang_count = joint_dof_dim[j]
-                        j_dof_end = j_dof_start + j_lin_count + j_ang_count
-                        if j_dof_start <= template_dof < j_dof_end:
-                            jnt_to_newton_jnt_template[mjc_jnt] = j
-                            break
+            # Map each template joint's DOFs directly in O(nv) instead of O(nv * njoint).
+            if dofs_per_world > 0:
+                dof_to_selected_joint = np.full(dofs_per_world, -1, dtype=np.int32)
+                for j in selected_joints:
+                    j_dof_start = int(joint_qd_start[j]) % dofs_per_world
+                    j_lin_count, j_ang_count = joint_dof_dim[j]
+                    j_dof_end = j_dof_start + int(j_lin_count) + int(j_ang_count)
+                    for d in range(j_dof_start, j_dof_end):
+                        if dof_to_selected_joint[d] < 0:
+                            dof_to_selected_joint[d] = j
+                for template_dof, mjc_jnt in enumerate(dof_to_mjc_joint):
+                    if mjc_jnt >= 0 and template_dof < dofs_per_world:
+                        j_hit = int(dof_to_selected_joint[template_dof])
+                        if j_hit >= 0:
+                            jnt_to_newton_jnt_template[mjc_jnt] = j_hit
             mjc_jnt_to_newton_jnt_np = self._tile_world_mapping(jnt_to_newton_jnt_template, nworld, joints_per_world)
             self.mjc_jnt_to_newton_jnt = wp.array(mjc_jnt_to_newton_jnt_np, dtype=wp.int32)
 
