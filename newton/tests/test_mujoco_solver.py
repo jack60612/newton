@@ -18805,6 +18805,24 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
                     states.reverse()
                 np.testing.assert_allclose(states[0].body_qd.numpy()[0], np.zeros(6), atol=1.0e-5)
 
+    def test_large_gpu_model_bounds_cpu_arena(self):
+        """Cap the quadratic auto-arena for large GPU models before compilation."""
+        if not wp.is_cuda_available():
+            self.skipTest("CUDA device required")
+        builder = newton.ModelBuilder()
+        for i in range(350):  # 2,100 DOFs exceeds the arena cap threshold.
+            body = builder.add_body(
+                xform=wp.transform(wp.vec3(float(i) * 0.5, 0.0, 1.0), wp.quat_identity()),
+                mass=0.2,
+                inertia=wp.mat33(np.eye(3) * 1.0e-3),
+            )
+            builder.add_shape_sphere(body, radius=0.05)
+        model = builder.finalize(device="cuda:0")
+        solver = SolverMuJoCo(model, use_mujoco_cpu=False, disable_contacts=True, njmax=64, nconmax=16)
+        self.assertEqual(solver.mj_model.nv, 2100)
+        self.assertLessEqual(solver.mj_model.narena, 512 * 1024 * 1024)
+        self.assertGreater(solver.mj_model.narena, 0)
+
     def test_control_without_arrays(self):
         """Treat a ``Control`` without ``joint_f`` or targets like one with zero forces and default targets."""
         builder = newton.ModelBuilder(gravity=(0.0, 0.0, -10.0))
