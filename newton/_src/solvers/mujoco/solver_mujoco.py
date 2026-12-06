@@ -9745,6 +9745,22 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             eq.solref = (0.0, 0.0)
             kinematic_welds.append(eq)
 
+        # C MuJoCo's auto-arena heuristic (spec.memory == -1) scales quadratically with nv
+        # (~21.9 GB at nv=22k, ~39 GB at nv=30k), causing spec.compile()'s internal mj_makeData
+        # to OOM on large GPU models whose CPU MjData is only used for initial compile/forward.
+        if not self.use_mujoco_cpu and spec.memory < 0:
+            nv_per_world = model.joint_dof_count // max(1, model.world_count)
+            if nv_per_world > 2000 or colliding_shapes_per_world > 4000:
+                cpu_contacts_disabled = (
+                    disable_contacts or not self._use_mujoco_contacts or bool(geom_exclude_shape_pairs)
+                )
+                if cpu_contacts_disabled:
+                    spec.memory = max(256 * 1024 * 1024, 8192 * nv_per_world)
+                else:
+                    spec.memory = min(
+                        4 * 1024 * 1024 * 1024, max(512 * 1024 * 1024, 16384 * colliding_shapes_per_world)
+                    )
+
         with warnings.catch_warnings():
             # MuJoCo's check does not count stretch elasticity, so elastic flexes without bending trip it.
             warnings.filterwarnings(
