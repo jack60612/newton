@@ -177,13 +177,24 @@ def compile_layout_collision_masks(model: Model, layout: ShapeLayout) -> Collisi
 
 
 def compile_layout_collision_exceptions(
-    model: Model, layout: ShapeLayout
-) -> tuple[CollisionGraphCompileResult, list[tuple[int, int]], list[tuple[int, int]], list[tuple[int, int]]]:
-    """Represent sparse shape filters with body excludes and restored geom pairs.
+    model: Model,
+    layout: ShapeLayout,
+    *,
+    use_geom_excludes: bool = False,
+) -> tuple[
+    CollisionGraphCompileResult,
+    list[tuple[int, int]],
+    list[tuple[int, int]],
+    list[tuple[int, int]],
+    list[tuple[int, int]],
+]:
+    """Represent sparse shape filters with body excludes and restored or excluded geom pairs.
 
     Body pairs use template body indices, static exclusions use representative
-    shape and body indices, and restored pairs use representative shape indices.
-    Corresponding worlds must have the same effective graph.
+    shape and body indices, restored pairs use representative shape indices,
+    and sparse geom-level exclusions (when ``use_geom_excludes=True``) use
+    representative shape indices. Corresponding worlds must have the same
+    effective graph.
     """
     count = len(layout.representative_shapes)
     present = layout.world_shapes >= 0
@@ -235,15 +246,37 @@ def compile_layout_collision_exceptions(
     body_filters: list[tuple[int, int]] = []
     static_filters: list[tuple[int, int]] = []
     restored: list[tuple[int, int]] = []
+    geom_excludes: list[tuple[int, int]] = []
     for owner_a, owner_b in sorted(owner_pairs):
-        if owner_a < 0:
-            static_filters.append((int(layout.representative_shapes[by_owner[owner_a][0]]), owner_b))
+        if use_geom_excludes:
+            pair_excluded: list[tuple[int, int]] = []
+            has_unexcluded = False
+            for a in by_owner[owner_a]:
+                for b in by_owner[owner_b]:
+                    if not ((int(contype[a]) & int(affinity[b])) or (int(contype[b]) & int(affinity[a]))):
+                        continue
+                    if tuple(sorted((a, b))) in excluded_set:
+                        pair_excluded.append(
+                            (int(layout.representative_shapes[a]), int(layout.representative_shapes[b]))
+                        )
+                    else:
+                        has_unexcluded = True
+            if not has_unexcluded:
+                if owner_a < 0:
+                    static_filters.append((int(layout.representative_shapes[by_owner[owner_a][0]]), owner_b))
+                else:
+                    body_filters.append((owner_a, owner_b))
+            else:
+                geom_excludes.extend(pair_excluded)
         else:
-            body_filters.append((owner_a, owner_b))
-        for a in by_owner[owner_a]:
-            for b in by_owner[owner_b]:
-                if tuple(sorted((a, b))) in excluded_set:
-                    continue
-                if (int(contype[a]) & int(affinity[b])) or (int(contype[b]) & int(affinity[a])):
-                    restored.append((int(layout.representative_shapes[a]), int(layout.representative_shapes[b])))
-    return masks, body_filters, static_filters, restored
+            if owner_a < 0:
+                static_filters.append((int(layout.representative_shapes[by_owner[owner_a][0]]), owner_b))
+            else:
+                body_filters.append((owner_a, owner_b))
+            for a in by_owner[owner_a]:
+                for b in by_owner[owner_b]:
+                    if tuple(sorted((a, b))) in excluded_set:
+                        continue
+                    if (int(contype[a]) & int(affinity[b])) or (int(contype[b]) & int(affinity[a])):
+                        restored.append((int(layout.representative_shapes[a]), int(layout.representative_shapes[b])))
+    return masks, body_filters, static_filters, restored, geom_excludes

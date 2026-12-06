@@ -9960,117 +9960,46 @@ class TestMuJoCoOptions(unittest.TestCase):
             "mjDSBL_MULTICCD should not be set when enable_multiccd=True",
         )
 
-    _CROSSTREE_DAMPER_MJCF = """<mujoco>
-    <option integrator="implicitfast" gravity="0 0 0"/>
-    <worldbody>
-        <body name="a"><joint name="a" type="slide" axis="1 0 0"/><geom size=".1" mass="1"/></body>
-        <body name="b" pos="0 1 0"><joint name="b" type="slide" axis="1 0 0"/><geom size=".1" mass="1"/></body>
-        <body name="c" pos="0 2 0"><joint name="c" type="slide" axis="1 0 0"/><geom size=".1" mass="1"/></body>
-    </worldbody>
-    <tendon>
-        <fixed name="sum"><joint joint="a" coef="1"/><joint joint="b" coef="1"/><joint joint="c" coef="1"/></fixed>
-    </tendon>
-    <actuator>
-        <general name="damper" tendon="sum" biastype="affine" biasprm="0 0 -1000"/>
-    </actuator>
-</mujoco>"""
+    def test_partial_body_shape_filter_pairs_use_geom_excludes_on_gpu(self):
+        """Partial-body shape filter pairs emit zero restored <pair>s on GPU and match CPU contacts."""
+        builder = newton.ModelBuilder()
+        b0 = builder.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
+        s0a = builder.add_shape_sphere(b0, xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()), radius=0.1)
+        builder.add_shape_sphere(b0, xform=wp.transform((0.3, 0.0, 0.0), wp.quat_identity()), radius=0.1)
+        b1 = builder.add_body(xform=wp.transform((0.0, 0.0, 0.65), wp.quat_identity()))
+        s1a = builder.add_shape_sphere(b1, xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()), radius=0.1)
+        builder.add_shape_sphere(b1, xform=wp.transform((0.3, 0.0, 0.0), wp.quat_identity()), radius=0.1)
+        # Add 34 disjoint filtered pairs (matching) so exact 32-bit contype/conaffinity masks cannot fit.
+        for i in range(34):
+            ba = builder.add_body(xform=wp.transform((2.0 + i * 0.5, 0.0, 0.5), wp.quat_identity()))
+            bb = builder.add_body(xform=wp.transform((2.0 + i * 0.5, 0.5, 0.5), wp.quat_identity()))
+            sa = builder.add_shape_sphere(ba, radius=0.05)
+            sb = builder.add_shape_sphere(bb, radius=0.05)
+            builder.shape_collision_filter_pairs.append((sa, sb))
+        # Exclude only (s0a, s1a) while leaving (s0b, s1b) colliding.
+        builder.shape_collision_filter_pairs.append((min(s0a, s1a), max(s0a, s1a)))
+        model = builder.finalize()
 
-    def test_implicit_crosstree_iterations_default_and_forwarding(self):
-        """Keep MuJoCo Warp's native implicitfast solve unless cross-tree iterations are requested."""
-        model = self._create_multiworld_model(world_count=1)
-        self.assertEqual(SolverMuJoCo(model).mjw_model.opt.implicit_crosstree_iterations, 0)
-        solver = SolverMuJoCo(model, implicit_crosstree_iterations=2)
-        self.assertEqual(solver.implicit_crosstree_iterations, 2)
-        self.assertEqual(solver.mjw_model.opt.implicit_crosstree_iterations, 2)
+        solver_gpu = SolverMuJoCo(model, use_mujoco_cpu=False)
+        solver_cpu = SolverMuJoCo(model, use_mujoco_cpu=True)
 
-    def test_implicit_crosstree_iterations_rejects_invalid_values(self):
-        """Reject invalid counts, the CPU backend, and integrators other than implicitfast."""
-        model = self._create_multiworld_model(world_count=1)
-        for value in (True, 1.5, "2"):
-            with self.subTest(value=value):
-                with self.assertRaisesRegex(TypeError, "implicit_crosstree_iterations must be an integer"):
-                    SolverMuJoCo(model, implicit_crosstree_iterations=value)
-        with self.assertRaisesRegex(ValueError, "must be non-negative"):
-            SolverMuJoCo(model, implicit_crosstree_iterations=-1)
-        with self.assertRaisesRegex(ValueError, "requires the MuJoCo Warp backend"):
-            SolverMuJoCo(model, use_mujoco_cpu=True, implicit_crosstree_iterations=2)
-        with self.assertRaisesRegex(ValueError, "requires the implicitfast integrator"):
-            SolverMuJoCo(model, integrator="euler", implicit_crosstree_iterations=2)
+        self.assertEqual(solver_gpu.mj_model.npair, 0)
+        self.assertGreaterEqual(solver_gpu.mjw_model.geom_exclude_signature.shape[0], 1)
+        self.assertGreater(solver_cpu.mj_model.npair, 0)
 
-    def test_implicit_crosstree_iterations_stabilizes_damper_across_articulations(self):
-        """A stiff damper across three articulations diverges natively and decays when enabled."""
-        for iterations in (0, 2):
-            with self.subTest(iterations=iterations):
-                builder = newton.ModelBuilder()
-                builder.add_mjcf(self._CROSSTREE_DAMPER_MJCF, ctrl_direct=True)
-                model = builder.finalize()
-                solver = SolverMuJoCo(
-                    model, integrator="implicitfast", disable_contacts=True, implicit_crosstree_iterations=iterations
-                )
-                state_in, state_out = model.state(), model.state()
-                qd0 = np.array([1.0, -0.5, 0.2], dtype=np.float32)
-                state_in.joint_qd.assign(qd0)
-                control = model.control()
-                for _ in range(100):
-                    solver.step(state_in, state_out, control, None, 0.01)
-                    state_in, state_out = state_out, state_in
-                qd = state_in.joint_qd.numpy()
-                if iterations:
-                    self.assertLess(abs(qd.sum()), 1e-3)
-                    np.testing.assert_allclose(qd - qd.mean(), qd0 - qd0.mean(), atol=1e-4)
-                else:
-                    # the explicit cross-tree damping grows the (1, 1, 1) mode by 1.7x per step
-                    self.assertGreater(np.abs(qd).max(), 100.0)
-
-    _SKIP_TREES_MJCF = """<mujoco>
-    <worldbody>
-        <geom type="plane" size="5 5 .1"/>
-        <body name="ball" pos="0 0 .099"><freejoint/><geom size=".1" mass="1"/></body>
-        <body name="link0" pos="1 0 2">
-            <joint type="hinge" axis="1 0 0" damping=".1"/><geom type="capsule" fromto="0 0 0 0 .3 0" size=".02"/>
-            <body name="link1" pos="0 .3 0">
-                <joint type="hinge" axis="1 0 0" damping=".1"/><geom type="capsule" fromto="0 0 0 0 .3 0" size=".02"/>
-            </body>
-        </body>
-    </worldbody>
-</mujoco>"""
-
-    def test_skip_unconstrained_trees_default_and_forwarding(self):
-        """Iterate every degree of freedom unless skipping trees without constraint rows is requested."""
-        model = self._create_multiworld_model(world_count=1)
-        self.assertFalse(SolverMuJoCo(model, solver="cg").mjw_model.opt.skip_unconstrained_trees)
-        solver = SolverMuJoCo(model, solver="cg", skip_unconstrained_trees=True)
-        self.assertTrue(solver.skip_unconstrained_trees)
-        self.assertTrue(solver.mjw_model.opt.skip_unconstrained_trees)
-
-    def test_skip_unconstrained_trees_rejects_invalid_values(self):
-        """Reject non-bool values, the CPU backend, and solvers other than CG."""
-        model = self._create_multiworld_model(world_count=1)
-        for value in (1, "true", None):
-            with self.subTest(value=value):
-                with self.assertRaisesRegex(TypeError, "skip_unconstrained_trees must be a bool"):
-                    SolverMuJoCo(model, solver="cg", skip_unconstrained_trees=value)
-        with self.assertRaisesRegex(ValueError, "requires the MuJoCo Warp backend"):
-            SolverMuJoCo(model, solver="cg", use_mujoco_cpu=True, skip_unconstrained_trees=True)
-        with self.assertRaisesRegex(ValueError, "requires the CG solver"):
-            SolverMuJoCo(model, solver="newton", skip_unconstrained_trees=True)
-
-    def test_skip_unconstrained_trees_matches_full_solve(self):
-        """A resting ball (contact rows) and a swinging pendulum (no rows) follow the full CG solve."""
-        q = {}
-        for skip in (False, True):
-            builder = newton.ModelBuilder()
-            builder.add_mjcf(self._SKIP_TREES_MJCF)
-            model = builder.finalize()
-            solver = SolverMuJoCo(model, solver="cg", integrator="implicitfast", skip_unconstrained_trees=skip)
+        for solver in (solver_gpu, solver_cpu):
             state_in, state_out = model.state(), model.state()
-            control = model.control()
-            for _ in range(200):
-                solver.step(state_in, state_out, control, None, 0.002)
-                state_in, state_out = state_out, state_in
-            q[skip] = state_in.joint_q.numpy()
-            self.assertGreater(int(solver.mjw_data.nefc.numpy()[0]), 0)
-        np.testing.assert_allclose(q[True], q[False], atol=1e-4)
+            solver.step(state_in, state_out, model.control(), None, 0.002)
+        ncon_gpu = int(solver_gpu.mjw_data.nacon.numpy()[0])
+        ncon_cpu = int(solver_cpu.mj_data.ncon)
+        self.assertGreaterEqual(ncon_gpu, 1)
+        self.assertEqual(ncon_gpu, ncon_cpu)
+        pairs_gpu = {
+            tuple(sorted(int(x) for x in solver_gpu.mjw_data.contact.geom.numpy()[i])) for i in range(ncon_gpu)
+        }
+        pairs_cpu = {tuple(sorted(int(x) for x in solver_cpu.mj_data.contact.geom[i])) for i in range(ncon_cpu)}
+        self.assertEqual(pairs_gpu, pairs_cpu)
+        self.assertNotIn((0, 2), pairs_gpu)
 
 
 class TestMuJoCoArticulationConversion(unittest.TestCase):

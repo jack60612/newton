@@ -4708,8 +4708,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         strict_capacity: bool = False,
         kinematic_switchable_roots: bool = True,
         run_qacc_smooth: bool = False,
-        implicit_crosstree_iterations: int = 0,
-        skip_unconstrained_trees: bool = False,
     ):
         """
         Solver options (e.g., ``impratio``) follow this resolution priority:
@@ -4834,16 +4832,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 ``mujoco_warp.factor_m`` before ``mujoco_warp.solve_m``. MuJoCo Warp computes both
                 regardless with the CG solver, noslip iterations, warmstart disabled, no solver
                 iterations, or ``njmax=0``, and native MuJoCo (``use_mujoco_cpu=True``) always does.
-
-            implicit_crosstree_iterations: Number of fixed preconditioned conjugate-gradient
-                iterations MuJoCo Warp's ``implicitfast`` integrator spends on actuator and tendon
-                damping between degrees of freedom outside the mass matrix's kinematic-tree
-                sparsity (for example, a damper between two articulations). The native solve
-                treats those couplings explicitly. ``0`` (default) keeps the native solve
-                unchanged. Requires the MuJoCo Warp backend and the ``implicitfast`` integrator.
-            skip_unconstrained_trees: If True, MuJoCo Warp's CG solver skips kinematic
-                trees with no constraint rows while preserving their smooth acceleration.
-                Requires the MuJoCo Warp backend and the CG solver. Default is False.
         """
         if update_data_interval is not None:
             warnings.warn(_UPDATE_DATA_INTERVAL_DEPRECATION_MSG, NewtonDeprecationWarning, stacklevel=2)
@@ -4891,28 +4879,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             nvmax = int(nvmax)
         if sleep_tolerance is not None and (not math.isfinite(sleep_tolerance) or sleep_tolerance < 0.0):
             raise ValueError(f"sleep_tolerance must be finite and non-negative, got {sleep_tolerance}.")
-        if isinstance(implicit_crosstree_iterations, bool) or not isinstance(
-            implicit_crosstree_iterations, int | np.integer
-        ):
-            raise TypeError(
-                f"implicit_crosstree_iterations must be an integer, got {type(implicit_crosstree_iterations).__name__}."
-            )
-        if implicit_crosstree_iterations < 0:
-            raise ValueError(
-                f"implicit_crosstree_iterations must be non-negative, got {implicit_crosstree_iterations}."
-            )
-        implicit_crosstree_iterations = int(implicit_crosstree_iterations)
-        if implicit_crosstree_iterations and use_mujoco_cpu:
-            raise ValueError("implicit_crosstree_iterations requires the MuJoCo Warp backend (use_mujoco_cpu=False).")
-        self.implicit_crosstree_iterations = implicit_crosstree_iterations
-        """Fixed PCG iterations for implicitfast damping outside the mass-matrix sparsity (0 = native)."""
-        if not isinstance(skip_unconstrained_trees, bool | np.bool_):
-            raise TypeError(f"skip_unconstrained_trees must be a bool, got {type(skip_unconstrained_trees).__name__}.")
-        skip_unconstrained_trees = bool(skip_unconstrained_trees)
-        if skip_unconstrained_trees and use_mujoco_cpu:
-            raise ValueError("skip_unconstrained_trees requires the MuJoCo Warp backend (use_mujoco_cpu=False).")
-        self.skip_unconstrained_trees = skip_unconstrained_trees
-        """Whether CG skips kinematic trees without constraint rows."""
         self.enable_sleeping = enable_sleeping
         """Whether MuJoCo Warp sleeping is enabled."""
         self.nvmax = nvmax
@@ -5302,18 +5268,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if self.mjw_model is not None:
             self.mjw_model.opt.run_collision_detection = use_mujoco_contacts
             self.mjw_model.opt.run_qacc_smooth = run_qacc_smooth
-            if implicit_crosstree_iterations:
-                if int(self.mjw_model.opt.integrator) != int(mujoco.mjtIntegrator.mjINT_IMPLICITFAST):
-                    raise ValueError("implicit_crosstree_iterations requires the implicitfast integrator.")
-                self.mjw_model.opt.implicit_crosstree_iterations = implicit_crosstree_iterations
-            if skip_unconstrained_trees:
-                if not hasattr(self.mjw_model.opt, "skip_unconstrained_trees"):
-                    raise ValueError(
-                        "skip_unconstrained_trees requires a MuJoCo Warp build with Option.skip_unconstrained_trees."
-                    )
-                if int(self.mjw_model.opt.solver) != int(mujoco.mjtSolver.mjSOL_CG):
-                    raise ValueError("skip_unconstrained_trees requires the CG solver.")
-                self.mjw_model.opt.skip_unconstrained_trees = True
         if use_speculative_contacts:
             if self.mjw_model.opt.integrator not in (
                 mujoco.mjtIntegrator.mjINT_EULER,
@@ -8383,6 +8337,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             else None
         )
         restored_collision_pairs: list[tuple[int, int]] = []
+        geom_exclude_shape_pairs: list[tuple[int, int]] = []
         use_pair_filters = False
         colored_masks = None
         if heterogeneous_geoms:
@@ -8418,8 +8373,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     model.shape_body.numpy()[colliding_shapes],
                     np.ones(len(colliding_shapes), dtype=bool),
                 )
-            compiled_masks, body_filters, static_body_filters, restored_collision_pairs = (
-                compile_layout_collision_exceptions(model, collision_layout)
+            compiled_masks, body_filters, static_body_filters, restored_collision_pairs, geom_exclude_shape_pairs = (
+                compile_layout_collision_exceptions(
+                    model,
+                    collision_layout,
+                    use_geom_excludes=not self.use_mujoco_cpu,
+                )
             )
             filtered_static_shapes = {shape for shape, _ in static_body_filters}
             use_preserved_collision_masks = False
@@ -9867,8 +9826,23 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             batch_sizes = dict.fromkeys(_MJW_BATCHED_MODEL_FIELDS, nworld) if nworld > 1 else None
             if batch_sizes is not None and len(generated_pair_ids):
                 batch_sizes.update(geom_adhesion=nworld, pair_adhesion=nworld)
+            mjc_geom_exclude_pairs: np.ndarray | None = None
+            if geom_exclude_shape_pairs:
+                shape_to_mjc_geom = {shape: geom_idx for geom_idx, shape in geom_to_shape_idx.items()}
+                mapped = [
+                    (shape_to_mjc_geom[sa], shape_to_mjc_geom[sb])
+                    for sa, sb in geom_exclude_shape_pairs
+                    if sa in shape_to_mjc_geom and sb in shape_to_mjc_geom
+                ]
+                if mapped:
+                    mjc_geom_exclude_pairs = np.asarray(mapped, dtype=np.int32)
             try:
-                self.mjw_model = mujoco_warp.put_model(self.mj_model, batch_sizes=batch_sizes)
+                if mjc_geom_exclude_pairs is not None:
+                    self.mjw_model = mujoco_warp.put_model(
+                        self.mj_model, batch_sizes=batch_sizes, geom_exclude_pairs=mjc_geom_exclude_pairs
+                    )
+                else:
+                    self.mjw_model = mujoco_warp.put_model(self.mj_model, batch_sizes=batch_sizes)
                 # Constants computed by notify_model_changed also reduce floats.
                 # Enabling the option after construction is already too late.
                 flags = mujoco_warp.DeterminismType
@@ -9883,9 +9857,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # Seed generated contacts before the initial CPU forward and put_data,
             # so its contact materials agree with automatically mixed geoms.
             self._update_derived_pair_properties(sync_cpu=True)
-            # Newton-generated contact scenes do not need an initial native
-            # contact set; restore the option before handing the model to MJWarp.
-            restore_contact_disable = not disable_contacts and not self._use_mujoco_contacts
+            # Newton-generated contact scenes (and sparse GPU geom exclusions not represented on CPU
+            # mj_model) do not need an initial CPU contact set; restore the option before handing the model to MJWarp.
+            restore_contact_disable = not disable_contacts and (
+                not self._use_mujoco_contacts or bool(geom_exclude_shape_pairs)
+            )
             if restore_contact_disable:
                 self.mj_model.opt.disableflags |= mujoco.mjtDisableBit.mjDSBL_CONTACT
             try:
