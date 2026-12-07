@@ -17338,6 +17338,31 @@ class TestMuJoCoWithoutBodyForces(unittest.TestCase):
         self.assertLessEqual(solver.mj_model.narena, 512 * 1024 * 1024)
         self.assertGreater(solver.mj_model.narena, 0)
 
+    def test_single_world_initial_sync_skips_redundant_set_const(self):
+        """Single-world GPU init reuses compiled C MuJoCo constants; runtime updates still run set_const."""
+        if not wp.is_cuda_available():
+            self.skipTest("CUDA device required")
+        builder = newton.ModelBuilder()
+        b0 = builder.add_link(
+            xform=wp.transform(wp.vec3(0.0, 0.0, 1.0), wp.quat_identity()),
+            mass=0.5,
+            inertia=wp.mat33(np.diag([0.01, 0.01, 0.01])),
+        )
+        builder.add_shape_capsule(b0, radius=0.03, half_height=0.2)
+        j0 = builder.add_joint_revolute(-1, b0, axis=wp.vec3(1.0, 0.0, 0.0))
+        builder.add_articulation([j0])
+        model = builder.finalize(device="cuda:0")
+
+        orig_set_const_0 = SolverMuJoCo._set_const_0
+        with patch.object(SolverMuJoCo, "_set_const_0", wraps=orig_set_const_0, autospec=True) as spy:
+            solver = SolverMuJoCo(model, use_mujoco_cpu=False, kinematic_switchable_roots=False)
+            self.assertEqual(spy.call_count, 0)
+            np.testing.assert_allclose(solver.mjw_model.body_invweight0.numpy()[0], solver.mj_model.body_invweight0)
+            np.testing.assert_allclose(solver.mjw_model.dof_invweight0.numpy()[0], solver.mj_model.dof_invweight0)
+            # Runtime inertial mutation must still invoke _set_const_0.
+            solver.notify_model_changed(ModelFlags.BODY_INERTIAL_PROPERTIES)
+            self.assertEqual(spy.call_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

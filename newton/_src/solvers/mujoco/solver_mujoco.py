@@ -6342,16 +6342,26 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 or update_connect_constraint_anchors
             ):
                 with wp.ScopedDevice(self.model.device):
+                    # On initial single-world GPU sync, C++ MjSpec.compile() just computed
+                    # exact float64 FIXED / KIN0 / INERT0 constants for world 0 and put_model()
+                    # uploaded them; skip the redundant GPU set_const / inv_m recomputation
+                    # unless kinematic locks, dampratio placeholders, or site constants apply.
+                    skip_initial_const = (
+                        getattr(self, "_initial_model_sync", False)
+                        and self.mjw_data.nworld == 1
+                        and self._kinematic_weld_eq is None
+                        and not self._dampratio_actuators
+                    )
                     # Keep the compiled actuator_lengthrange: MuJoCo computes it by simulation at compile
                     # time, and mujoco_warp.set_length_range() would overwrite muscle ranges with limits * gear.
-                    if need_const_fixed:
+                    if need_const_fixed and not skip_initial_const:
                         self._mujoco_warp.set_const(
                             self.mjw_model,
                             self.mjw_data,
                             groups=self._mujoco_warp.SetConstGroup.FIXED,
                             restore=False,
                         )
-                    if need_const_0:
+                    if need_const_0 and not skip_initial_const:
                         self._set_const_0()
                     if need_solref_update:
                         self._update_solref_from_invweight0()
@@ -8538,12 +8548,12 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     supported_site_types = {GeoType.SPHERE, GeoType.CAPSULE, GeoType.CYLINDER, GeoType.BOX}
                     site_geom_type = stype if stype in supported_site_types else GeoType.SPHERE
 
-                    tf = wp.transform(*shape_transform[shape])
+                    st = shape_transform[shape]
                     site_params = {
                         "type": geom_type_mapping[site_geom_type],
                         "name": name,
-                        "pos": tf.p,
-                        "quat": quat_to_mjc(tf.q),
+                        "pos": st[:3],
+                        "quat": (st[6], st[3], st[4], st[5]),
                     }
 
                     size = shape_size[shape]
@@ -8570,7 +8580,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     "type": geom_type_mapping[stype],
                     "name": name,
                 }
-                tf = wp.transform(*shape_transform[shape])
+                st = shape_transform[shape]
                 if stype == GeoType.HFIELD:
                     # Retrieve heightfield source
                     hfield_src = model.shape_source[shape]
@@ -8585,13 +8595,18 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     # Shift geom origin so data=0 maps to min_z, along the
                     # heightfield's own z axis. update_geom_properties_kernel
                     # re-applies the same shift whenever geom poses are synced.
-                    tf = tf * wp.transform(wp.vec3(0.0, 0.0, hfield_src.min_z * hfield_scale[2]), wp.quat_identity())
-                elif stype == GeoType.CONE:
-                    geom_params["meshname"] = add_cone_asset(shape)
-                elif stype == GeoType.MESH or stype == GeoType.CONVEX_MESH:
-                    geom_params["meshname"] = add_mesh_asset(shape)
-                geom_params["pos"] = tf.p
-                geom_params["quat"] = quat_to_mjc(tf.q)
+                    tf = wp.transform(*st) * wp.transform(
+                        wp.vec3(0.0, 0.0, hfield_src.min_z * hfield_scale[2]), wp.quat_identity()
+                    )
+                    geom_params["pos"] = tf.p
+                    geom_params["quat"] = quat_to_mjc(tf.q)
+                else:
+                    if stype == GeoType.CONE:
+                        geom_params["meshname"] = add_cone_asset(shape)
+                    elif stype == GeoType.MESH or stype == GeoType.CONVEX_MESH:
+                        geom_params["meshname"] = add_mesh_asset(shape)
+                    geom_params["pos"] = st[:3]
+                    geom_params["quat"] = (st[6], st[3], st[4], st[5])
                 size = shape_size[shape]
                 if np.any(size > 0.0):
                     # duplicate nonzero entries at places where size is 0
