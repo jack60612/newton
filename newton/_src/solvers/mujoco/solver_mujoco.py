@@ -6930,16 +6930,26 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 or update_connect_constraint_anchors
             ):
                 with wp.ScopedDevice(self.model.device):
+                    # On initial single-world GPU sync, C++ MjSpec.compile() just computed
+                    # exact float64 FIXED / KIN0 / INERT0 constants for world 0 and put_model()
+                    # uploaded them; skip the redundant GPU set_const / inv_m recomputation
+                    # unless kinematic locks, dampratio placeholders, or site constants apply.
+                    skip_initial_const = (
+                        getattr(self, "_initial_model_sync", False)
+                        and self.mjw_data.nworld == 1
+                        and self._kinematic_weld_eq is None
+                        and not self._dampratio_actuators
+                    )
                     # Keep the compiled actuator_lengthrange: MuJoCo computes it by simulation at compile
                     # time, and mujoco_warp.set_length_range() would overwrite muscle ranges with limits * gear.
-                    if need_const_fixed:
+                    if need_const_fixed and not skip_initial_const:
                         self._mujoco_warp.set_const(
                             self.mjw_model,
                             self.mjw_data,
                             groups=self._mujoco_warp.SetConstGroup.FIXED,
                             restore=False,
                         )
-                    if need_const_0:
+                    if need_const_0 and not skip_initial_const:
                         self._set_const_0()
                     if need_solref_update:
                         self._update_solref_from_invweight0()
