@@ -3846,8 +3846,13 @@ def check_sleep_state_sync_kernel(
     already_synced_asleep: wp.array[wp.int32],
     should_sync: wp.array[wp.int32],
 ):
-    """Sync Newton state while trees are awake and on the transition step to full sleep."""
-    if ntree_awake[0] > 0:
+    """Sync Newton state while any world has awake trees and on the transition step to full sleep."""
+    any_awake = wp.int32(0)
+    for w in range(ntree_awake.shape[0]):
+        if ntree_awake[w] > 0:
+            any_awake = wp.int32(1)
+            break
+    if any_awake > 0:
         should_sync[0] = 1
         already_synced_asleep[0] = 0
     elif already_synced_asleep[0] == 0:
@@ -3862,9 +3867,14 @@ def clear_flag_if_world_selected_kernel(
     world_mask: wp.array[wp.bool],
     flag: wp.array[wp.int32],
 ):
-    """Clear a single-world flag when no mask is supplied or world 0 is selected."""
-    if not world_mask or world_mask[0]:
+    """Clear a sleep sync flag when no mask is supplied or any world is selected."""
+    if not world_mask:
         flag[0] = 0
+        return
+    for w in range(world_mask.shape[0]):
+        if world_mask[w]:
+            flag[0] = 0
+            return
 
 
 @wp.kernel(enable_backward=False)
