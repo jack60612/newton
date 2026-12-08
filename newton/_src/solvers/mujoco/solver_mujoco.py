@@ -7816,7 +7816,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             skip_if_asleep
             and is_mjwarp
             and self.enable_sleeping
-            and nworld == 1
             and state is state_prev
             and observables is None
             and self.mjw_model is not None

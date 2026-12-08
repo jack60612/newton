@@ -571,6 +571,49 @@ class TestMuJoCoSleeping(unittest.TestCase):
             solver.step(state, state, control, contacts, 0.002)
             np.testing.assert_array_equal(solver.mjw_data.tree_asleep.numpy()[0] < 0, [True, False])
 
+    def test_multiworld_inplace_step_syncs_zero_velocity_and_selective_world_wake(self):
+        model = _build_sleep_model(world_count=2)
+        solver = SolverMuJoCo(
+            model, enable_sleeping=True, nvmax=1, sleep_tolerance=1.0e-3, iterations=2, disable_contacts=True
+        )
+        state = model.state()
+        control = model.control()
+        contacts = newton.CollisionPipeline(model).contacts()
+        qd = state.joint_qd.numpy()
+        qd[:] = 5.0e-4
+        state.joint_qd.assign(qd)
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+
+        for _ in range(20):
+            solver.step(state, state, control, contacts, 0.002)
+            if np.all(solver.mjw_data.ntree_awake.numpy() == 0):
+                break
+
+        np.testing.assert_array_equal(solver.mjw_data.ntree_awake.numpy(), [0, 0])
+        np.testing.assert_array_equal(state.joint_qd.numpy(), 0.0)
+        np.testing.assert_array_equal(state.body_qd.numpy(), 0.0)
+
+        # While all worlds stay asleep, inplace steps keep sleeping and skip sync cleanly.
+        for _ in range(10):
+            solver.step(state, state, control, contacts, 0.002)
+            np.testing.assert_array_equal(solver.mjw_data.ntree_awake.numpy(), [0, 0])
+
+        # Resetting only world 1 clears the single-world sync skip flag and resets world 1's state.
+        mask = wp.array([False, True, False], dtype=wp.bool, device=model.device)
+        qpos = solver.mjw_data.qpos.numpy()
+        qpos[1, 0] = 0.4
+        solver.mjw_data.qpos.assign(qpos)
+        solver.reset(state, world_mask=mask, flags=ModelFlags.NONE)
+        self.assertEqual(int(solver._sleep_already_synced_asleep.numpy()[0]), 0)
+
+        # Waking only world 1 via joint_qd wakes world 1 while world 0 stays asleep and syncs body state.
+        qd = state.joint_qd.numpy()
+        qd[1] = 0.25
+        state.joint_qd.assign(qd)
+        solver.step(state, state, control, contacts, 0.002)
+        np.testing.assert_array_equal(solver.mjw_data.ntree_awake.numpy(), [0, 1])
+        self.assertGreater(abs(float(state.joint_q.numpy()[1])), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
