@@ -3807,11 +3807,64 @@ def copy_qpos_and_detect_tree_change_kernel(
     if world_mask and not world_mask[worldid]:
         return
     value = qpos_new[worldid, i]
-    if wp.abs(value - qpos[worldid, i]) > tolerance:
+    current = qpos[worldid, i]
+    if wp.abs(value - current) > tolerance * wp.max(1.0, wp.abs(current)):
         treeid = qpos_treeid[i]
         if treeid >= 0:
             wp.atomic_max(tree_changed, worldid, treeid, 1)
     qpos[worldid, i] = value
+
+
+@wp.kernel(enable_backward=False)
+def copy_qvel_and_detect_tree_change_kernel(
+    qvel_new: wp.array2d[wp.float32],
+    world_mask: wp.array[wp.bool],
+    tolerance: float,
+    qvel_treeid: wp.array[wp.int32],
+    tree_asleep: wp.array2d[wp.int32],
+    qvel: wp.array2d[wp.float32],
+    tree_changed: wp.array2d[wp.int32],
+):
+    """Copy converted velocities, keeping asleep DOFs at zero unless externally edited."""
+    worldid, i = wp.tid()
+    if world_mask and not world_mask[worldid]:
+        return
+    value = qvel_new[worldid, i]
+    treeid = qvel_treeid[i]
+    if treeid < 0 or tree_asleep[worldid, treeid] < 0:
+        qvel[worldid, i] = value
+        return
+    current = qvel[worldid, i]
+    if wp.abs(value - current) > tolerance * wp.max(1.0, wp.abs(current)):
+        wp.atomic_max(tree_changed, worldid, treeid, 1)
+        qvel[worldid, i] = value
+
+
+@wp.kernel(enable_backward=False)
+def check_sleep_state_sync_kernel(
+    ntree_awake: wp.array[wp.int32],
+    already_synced_asleep: wp.array[wp.int32],
+    should_sync: wp.array[wp.int32],
+):
+    """Sync Newton state while trees are awake and on the transition step to full sleep."""
+    if ntree_awake[0] > 0:
+        should_sync[0] = 1
+        already_synced_asleep[0] = 0
+    elif already_synced_asleep[0] == 0:
+        should_sync[0] = 1
+        already_synced_asleep[0] = 1
+    else:
+        should_sync[0] = 0
+
+
+@wp.kernel(enable_backward=False)
+def clear_flag_if_world_selected_kernel(
+    world_mask: wp.array[wp.bool],
+    flag: wp.array[wp.int32],
+):
+    """Clear a single-world flag when no mask is supplied or world 0 is selected."""
+    if not world_mask or world_mask[0]:
+        flag[0] = 0
 
 
 @wp.kernel(enable_backward=False)

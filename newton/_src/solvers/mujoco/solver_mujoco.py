@@ -91,6 +91,8 @@ from .kernels import (
     apply_mjc_qfrc_kernel,
     build_ref_q_kernel,
     capture_actuator_dampratio_kernel,
+    check_sleep_state_sync_kernel,
+    clear_flag_if_world_selected_kernel,
     collect_overflow_kernel,
     convert_mj_coords_to_warp_kernel,
     convert_mj_particles_to_warp_kernel,
@@ -102,6 +104,7 @@ from .kernels import (
     convert_warp_particles_to_mj_kernel,
     copy_actuator_moment_kernel,
     copy_qpos_and_detect_tree_change_kernel,
+    copy_qvel_and_detect_tree_change_kernel,
     create_convert_mjw_contacts_to_newton_kernel,
     create_inverse_shape_mapping_kernel,
     create_update_derived_pair_properties_kernel,
@@ -4886,7 +4889,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._sleep_awake_value = -(1 + int(mujoco.mjMINAWAKE))
         self._sleep_qpos: wp.array2d[wp.float32] | None = None
         self._sleep_qpos_treeid: wp.array[wp.int32] | None = None
+        self._sleep_qvel: wp.array2d[wp.float32] | None = None
+        self._sleep_qvel_treeid: wp.array[wp.int32] | None = None
         self._sleep_tree_changed: wp.array2d[wp.int32] | None = None
+        self._sleep_already_synced_asleep: wp.array[wp.int32] | None = None
+        self._sleep_should_sync: wp.array[wp.int32] | None = None
         self._initial_tree_asleep: wp.array[wp.int32] | None = None
         self._initial_tree_awake: wp.array[wp.int32] | None = None
         self._initial_body_awake: wp.array[wp.int32] | None = None
@@ -5676,8 +5683,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=self.model.device,
         )
         if self.enable_sleeping:
-            self._update_mjc_data(d, self.model, state, world_mask=world_mask)
             self._wake_sleeping_worlds(world_mask, clear_overflow=True)
+            self._update_mjc_data(d, self.model, state, world_mask=world_mask)
             # Sleeping trees retain derived state, so rebuild it at the reset
             # coordinates before restoring the initial sleep bookkeeping.
             with wp.ScopedDevice(self.model.device), self._scoped_mujoco_warp_execution():
@@ -5767,6 +5774,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             device=self.model.device,
         )
+        if self._sleep_already_synced_asleep is not None:
+            wp.launch(
+                clear_flag_if_world_selected_kernel,
+                dim=1,
+                inputs=[world_mask],
+                outputs=[self._sleep_already_synced_asleep],
+                device=self.model.device,
+            )
 
     def _wake_sleeping_worlds(
         self,
@@ -5810,6 +5825,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             device=self.model.device,
         )
+        if self._sleep_already_synced_asleep is not None:
+            wp.launch(
+                clear_flag_if_world_selected_kernel,
+                dim=1,
+                inputs=[world_mask],
+                outputs=[self._sleep_already_synced_asleep],
+                device=self.model.device,
+            )
 
     def _enable_rne_postconstraint(self, observables: SolverBase.Observables | None = None):
         """Request computation of RNE forces for solver observables."""
@@ -6697,7 +6720,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             ],
             outputs=[
                 self._sleep_qpos if sleep_redirect else qpos,
-                qvel,
+                self._sleep_qvel if sleep_redirect else qvel,
                 mjw_data.mocap_pos if jnt_mocap is not None else None,
                 mjw_data.mocap_quat if jnt_mocap is not None else None,
                 mocap_root_moved,
@@ -6727,7 +6750,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     self._particle_qvel_adr,
                     self._particle_pinned_body,
                 ],
-                outputs=[self._sleep_qpos if sleep_redirect else qpos, qvel, body_pos],
+                outputs=[
+                    self._sleep_qpos if sleep_redirect else qpos,
+                    self._sleep_qvel if sleep_redirect else qvel,
+                    body_pos,
+                ],
                 device=model.device,
             )
             if not is_mjwarp:
@@ -6742,6 +6769,19 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 dim=qpos.shape,
                 inputs=[self._sleep_qpos, world_mask, 1.0e-6, self._sleep_qpos_treeid],
                 outputs=[qpos, self._sleep_tree_changed],
+                device=model.device,
+            )
+            wp.launch(
+                copy_qvel_and_detect_tree_change_kernel,
+                dim=qvel.shape,
+                inputs=[
+                    self._sleep_qvel,
+                    world_mask,
+                    1.0e-6,
+                    self._sleep_qvel_treeid,
+                    self.mjw_data.tree_asleep,
+                ],
+                outputs=[qvel, self._sleep_tree_changed],
                 device=model.device,
             )
             wp.launch(
@@ -6942,8 +6982,17 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             and self.mjw_model.nmocap == 0
             and self.mjw_model.opt.graph_conditional
         ):
-            wp.capture_if(mj_data.ntree_awake, on_true=_sync_state)
+            wp.launch(
+                check_sleep_state_sync_kernel,
+                dim=1,
+                inputs=[mj_data.ntree_awake, self._sleep_already_synced_asleep],
+                outputs=[self._sleep_should_sync],
+                device=model.device,
+            )
+            wp.capture_if(self._sleep_should_sync, on_true=_sync_state)
         else:
+            if self._sleep_already_synced_asleep is not None:
+                self._sleep_already_synced_asleep.zero_()
             _sync_state()
 
         if is_mjwarp:
@@ -9851,6 +9900,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._particle_q0 = wp.array(model.particle_q.numpy()[selected_particles], dtype=wp.vec3, device=model.device)
         if self.enable_sleeping:
             qpos_treeid_np = np.full(self.mj_model.nq, -1, dtype=np.int32)
+            qvel_treeid_np = np.full(self.mj_model.nv, -1, dtype=np.int32)
             for jointid in range(self.mj_model.njnt):
                 qpos_start = int(self.mj_model.jnt_qposadr[jointid])
                 qpos_end = (
@@ -9858,9 +9908,16 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     if jointid + 1 < self.mj_model.njnt
                     else self.mj_model.nq
                 )
+                qvel_start = int(self.mj_model.jnt_dofadr[jointid])
+                qvel_end = (
+                    int(self.mj_model.jnt_dofadr[jointid + 1]) if jointid + 1 < self.mj_model.njnt else self.mj_model.nv
+                )
                 bodyid = int(self.mj_model.jnt_bodyid[jointid])
-                qpos_treeid_np[qpos_start:qpos_end] = int(self.mj_model.body_treeid[bodyid])
+                treeid = int(self.mj_model.body_treeid[bodyid])
+                qpos_treeid_np[qpos_start:qpos_end] = treeid
+                qvel_treeid_np[qvel_start:qvel_end] = treeid
             self._sleep_qpos_treeid = wp.array(qpos_treeid_np, dtype=wp.int32, device=model.device)
+            self._sleep_qvel_treeid = wp.array(qvel_treeid_np, dtype=wp.int32, device=model.device)
 
         self._update_mjc_data(self.mj_data, model, state)
 
@@ -10360,11 +10417,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             if self.enable_sleeping:
                 self._capture_initial_sleeping_state()
                 self._sleep_qpos = wp.empty_like(self.mjw_data.qpos)
+                self._sleep_qvel = wp.empty_like(self.mjw_data.qvel)
                 self._sleep_tree_changed = wp.zeros(
                     (nworld, self.mjw_model.ntree),
                     dtype=wp.int32,
                     device=self.model.device,
                 )
+                self._sleep_already_synced_asleep = wp.zeros(1, dtype=wp.int32, device=self.model.device)
+                self._sleep_should_sync = wp.ones(1, dtype=wp.int32, device=self.model.device)
                 if self._jnt_mocap is not None:
                     self._mocap_root_moved = wp.zeros(nworld, dtype=wp.bool, device=self.model.device)
 
