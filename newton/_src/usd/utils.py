@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import logging
 import math
 import os
 import warnings
 from collections.abc import Callable, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, overload
 
 import numpy as np
@@ -30,7 +33,7 @@ from ..utils.import_usd_deformable_utils import (
     _prim_has_collision_api,
     _warn_geometry_authored_material_attrs,
 )
-from ..utils.texture import _linear_to_srgb, linear_texture_to_srgb, load_texture
+from ..utils.texture import _linear_to_srgb, _texture_file_key, linear_texture_to_srgb, load_texture
 from ._mesh_loading import (  # noqa: F401
     _get_mesh_from_source,
     _UdimTexture,
@@ -2055,6 +2058,41 @@ def _color_to_display_space(
     return color_linear_to_srgb(color)
 
 
+class _ColorTextureCache:
+    """Reuse converted texture arrays for the lifetime of one USD import."""
+
+    def __init__(self):
+        self.files = {}
+        self.images = {}
+
+    def convert(self, texture):
+        file_key = _texture_file_key(texture)
+        if file_key is not None and file_key in self.files:
+            return self.files[file_key]
+        pixels = load_texture(texture)
+        if pixels is None:
+            return texture
+        image = linear_texture_to_srgb(pixels)
+        digest = hashlib.blake2b(memoryview(image).cast("B"), digest_size=16).digest()
+        image_key = (image.shape, image.dtype.str, digest)
+        image = self.images.setdefault(image_key, image)
+        if file_key is not None:
+            self.files[file_key] = image
+        return image
+
+
+_color_texture_cache = ContextVar("newton_usd_color_texture_cache", default=None)
+
+
+@contextmanager
+def _cache_color_textures(cache):
+    token = _color_texture_cache.set(cache)
+    try:
+        yield
+    finally:
+        _color_texture_cache.reset(token)
+
+
 def _resolve_color_texture_asset(
     asset: Any,
     prim: Usd.Prim,
@@ -2077,6 +2115,9 @@ def _resolve_color_texture_asset(
     if color_space == ColorSpace.SRGB:
         return texture
 
+    cache = _color_texture_cache.get()
+    if cache is not None:
+        return cache.convert(texture)
     pixels = load_texture(texture)
     if pixels is None:
         return texture

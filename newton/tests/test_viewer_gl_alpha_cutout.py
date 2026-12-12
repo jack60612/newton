@@ -4,7 +4,11 @@
 """Headless GL coverage for authored alpha-cutout mesh materials."""
 
 import ctypes
+import gc
+import tempfile
 import unittest
+import weakref
+from pathlib import Path
 
 import numpy as np
 import warp as wp
@@ -371,6 +375,226 @@ class TestViewerGLAlphaCutout(unittest.TestCase):
                 self.assertTrue(
                     any(obj.mesh.opacity_threshold == 0.5 and not obj.mesh.backface_culling for obj in instances)
                 )
+
+    def test_shared_textures_preserve_color_depth_and_shadow(self):
+        self._log_card(
+            self._source(texture=self.texture.copy(), opacity_texture=self.texture.copy(), opacity_threshold=0.5)
+        )
+        reference = self._frame()
+        first = self.viewer.objects["/cutout/card"]
+        shared_id = first.texture_id
+        self.assertIs(first.opacity_texture_id, shared_id)
+
+        # Equal images from independent arrays and files must share a texture.
+        with tempfile.TemporaryDirectory() as directory:
+            from PIL import Image
+
+            paths = [Path(directory) / "a.png", Path(directory) / "b.png"]
+            for path in paths:
+                Image.fromarray(self.texture).save(path)
+            sources = [self.texture.copy(), str(paths[0]), str(paths[1])]
+            for i, texture in enumerate(sources):
+                source = self._source(texture=texture, opacity_texture=texture, opacity_threshold=0.5)
+                self.viewer.log_geo(
+                    f"/shared/{i}", newton.GeoType.MESH, (1.0, 1.0, 1.0), 0.0, True, source, hidden=True
+                )
+                mesh = self.viewer.objects[f"/shared/{i}"]
+                self.assertEqual(mesh.texture_id.value, shared_id.value)
+                self.assertIs(mesh.opacity_texture_id, mesh.texture_id)
+
+        different = self.texture.copy()
+        different[1, 1, 0] = 1
+        self.viewer.log_geo(
+            "/shared/different",
+            newton.GeoType.MESH,
+            (1.0, 1.0, 1.0),
+            0.0,
+            True,
+            self._source(texture=different),
+            hidden=True,
+        )
+        other_id = self.viewer.objects["/shared/different"].texture_id
+        self.assertNotEqual(other_id.value, shared_id.value)
+        for actual, expected in zip(self._frame(), reference, strict=True):
+            np.testing.assert_array_equal(actual, expected)
+
+        self.viewer.clear_model()
+        self.assertFalse(RendererGL.gl.glIsTexture(shared_id))
+        self.assertFalse(RendererGL.gl.glIsTexture(other_id))
+
+    def test_mutable_log_mesh_detaches_without_changing_other_meshes(self):
+        device = self.viewer.device
+        points = wp.array(self.vertices, dtype=wp.vec3, device=device)
+        indices = wp.array(self.indices, dtype=wp.int32, device=device)
+        normals = wp.array(self.normals, dtype=wp.vec3, device=device)
+        uvs = wp.array(self.uvs, dtype=wp.vec2, device=device)
+        image = np.full((64, 64, 4), 255, dtype=np.uint8)
+        for name in ("/mutable/a", "/mutable/b"):
+            self.viewer.log_mesh(name, points, indices, normals, uvs, texture=image, hidden=True)
+        old_id = self.viewer.objects["/mutable/a"].texture_id
+        self.assertEqual(old_id.value, self.viewer.objects["/mutable/b"].texture_id.value)
+
+        # Change a byte that a 1024-sample hash would miss.
+        image[1, 1, 0] = 0
+        self.viewer.log_mesh("/mutable/a", points, indices, normals, uvs, texture=image, hidden=True)
+        new_id = self.viewer.objects["/mutable/a"].texture_id
+        self.assertNotEqual(new_id.value, old_id.value)
+        self.assertEqual(self.viewer.objects["/mutable/b"].texture_id.value, old_id.value)
+        self.assertTrue(RendererGL.gl.glIsTexture(old_id))
+
+        self.viewer.log_mesh("/mutable/b", points, indices, normals, uvs, texture=image, hidden=True)
+        self.assertEqual(self.viewer.objects["/mutable/b"].texture_id.value, new_id.value)
+        self.assertFalse(RendererGL.gl.glIsTexture(old_id))
+
+        # The viewer retains the uploaded GL image, not each temporary ndarray.
+        image_ref = weakref.ref(image)
+        del image
+        gc.collect()
+        self.assertIsNone(image_ref())
+        self.viewer._log_mesh("/mutable/a", points, indices, normals, uvs, texture=None, hidden=True, reuse_texture=True)
+        self.assertIsNone(self.viewer.objects["/mutable/a"].texture_id)
+
+    def test_model_prototypes_share_images_across_mirrored_and_distinct_meshes(self):
+        builder = newton.ModelBuilder()
+        for i in range(4):
+            source = self._source(texture=self.texture.copy(), opacity_texture=self.texture.copy(), opacity_threshold=0.5)
+            source.vertices = source.vertices + np.array((i * 0.01, 0.0, 0.0), dtype=np.float32)
+            scale = (-1.0, 1.0, 1.0) if i % 2 else (1.0, 1.0, 1.0)
+            builder.add_shape_mesh(-1, mesh=source, scale=scale)
+        model = builder.finalize(device="cpu")
+        self.viewer.set_model(model)
+        prototypes = [
+            obj.mesh for obj in self.viewer.objects.values() if isinstance(obj, MeshInstancerGL) and not obj.hidden
+        ]
+        self.assertEqual(len(prototypes), 4)
+        self.assertEqual(len({mesh.texture_id.value for mesh in prototypes}), 1)
+        self.assertTrue(all(mesh.opacity_texture_id.value == mesh.texture_id.value for mesh in prototypes))
+
+    def test_shared_texture_survives_other_layer_clear_and_replacement(self):
+        viewer = self.viewer
+        viewer.activate("A")
+        source = self._source(texture=self.texture)
+        viewer.log_geo("/card", newton.GeoType.MESH, (1.0, 1.0, 1.0), 0.0, True, source, hidden=True)
+        texture_id = viewer.objects["/layers/A/card"].texture_id
+
+        viewer.activate("B")
+        viewer.log_geo("/card", newton.GeoType.MESH, (1.0, 1.0, 1.0), 0.0, True, source, hidden=True)
+        self.assertEqual(viewer.objects["/layers/B/card"].texture_id.value, texture_id.value)
+        viewer.activate("A")
+        viewer.clear_model()
+        self.assertTrue(RendererGL.gl.glIsTexture(texture_id))
+
+        viewer.activate("B")
+        # Changing topology replaces the GL mesh while retaining the shared image.
+        replacement = newton.Mesh(
+            np.vstack((self.vertices, [[0.0, 0.0, 0.0]])).astype(np.float32),
+            self.indices,
+            normals=np.vstack((self.normals, [[0.0, -1.0, 0.0]])).astype(np.float32),
+            uvs=np.vstack((self.uvs, [[0.5, 0.5]])).astype(np.float32),
+            texture=self.texture,
+            compute_inertia=False,
+        )
+        viewer.log_geo("/card", newton.GeoType.MESH, (1.0, 1.0, 1.0), 0.0, True, replacement, hidden=True)
+        self.assertEqual(viewer.objects["/layers/B/card"].texture_id.value, texture_id.value)
+        viewer.clear_model()
+        self.assertFalse(RendererGL.gl.glIsTexture(texture_id))
+
+    def test_file_replacement_and_shared_separate_opacity(self):
+        from PIL import Image
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "texture.png"
+            Image.fromarray(self.texture).save(path)
+            for name, color in (("a", self.texture), ("b", 255 - self.texture), ("d", np.zeros_like(self.texture))):
+                self.viewer.log_geo(
+                    f"/mask/{name}",
+                    newton.GeoType.MESH,
+                    (1.0, 1.0, 1.0),
+                    0.0,
+                    True,
+                    self._source(texture=color, opacity_texture=str(path), opacity_threshold=0.5),
+                    hidden=True,
+                )
+            mesh_a = self.viewer.objects["/mask/a"]
+            mesh_b = self.viewer.objects["/mask/b"]
+            # The first mask is the albedo, while the second must not reuse
+            # the mipmapped albedo as its independently sampled opacity map.
+            self.assertEqual(mesh_a.opacity_texture_id.value, mesh_a.texture_id.value)
+            self.assertNotEqual(mesh_b.opacity_texture_id.value, mesh_a.texture_id.value)
+            self.assertEqual(mesh_b.opacity_texture_id.value, self.viewer.objects["/mask/d"].opacity_texture_id.value)
+
+            old_id = mesh_b.opacity_texture_id
+            changed = self.texture.copy()
+            changed[0, 0, 3] = 255
+            Image.fromarray(changed).save(path)
+            self.viewer.log_geo(
+                "/mask/c",
+                newton.GeoType.MESH,
+                (1.0, 1.0, 1.0),
+                0.0,
+                True,
+                self._source(opacity_texture=str(path), opacity_threshold=0.5),
+                hidden=True,
+            )
+            new_id = self.viewer.objects["/mask/c"].opacity_texture_id
+            self.assertNotEqual(new_id.value, old_id.value)
+            gl = RendererGL.gl
+            for texture_id, expected in ((old_id, self.texture), (new_id, changed)):
+                pixels = np.empty_like(expected)
+                gl.glBindTexture(gl.GL_TEXTURE_2D, texture_id)
+                gl.glGetTexImage(
+                    gl.GL_TEXTURE_2D, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, ctypes.c_void_p(pixels.ctypes.data)
+                )
+                np.testing.assert_array_equal(pixels, np.flipud(expected))
+            gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
+
+    def test_usd_linear_textures_share_decoded_arrays_per_import(self):
+        try:
+            from pxr import Sdf, Usd, UsdGeom, UsdShade
+        except ImportError:
+            self.skipTest("USD is not available")
+        from PIL import Image
+
+        from newton._src.usd._visuals import _UsdVisuals
+        from newton._src.utils.texture import linear_texture_to_srgb
+
+        with tempfile.TemporaryDirectory() as directory:
+            paths = [Path(directory) / "a.png", Path(directory) / "b.png"]
+            for path in paths:
+                Image.fromarray(self.texture).save(path)
+            stage = Usd.Stage.CreateInMemory()
+            prims = []
+            for i, path in enumerate((paths[0], paths[0], paths[1], paths[1])):
+                mesh = UsdGeom.Mesh.Define(stage, f"/World/Mesh{i}")
+                material = UsdShade.Material.Define(stage, f"/World/Material{i}")
+                surface = UsdShade.Shader.Define(stage, f"/World/Material{i}/Surface")
+                surface.CreateIdAttr("UsdPreviewSurface")
+                texture = UsdShade.Shader.Define(stage, f"/World/Material{i}/Texture")
+                texture.CreateIdAttr("UsdUVTexture")
+                texture.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath(str(path)))
+                texture.CreateInput("sourceColorSpace", Sdf.ValueTypeNames.Token).Set("raw")
+                texture.CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
+                surface.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).ConnectToSource(
+                    texture.ConnectableAPI(), "rgb"
+                )
+                material.CreateSurfaceOutput().ConnectToSource(surface.ConnectableAPI(), "surface")
+                UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(material)
+                prims.append(mesh.GetPrim())
+
+            visuals = _UsdVisuals(stage)
+            images = [visuals.get_material_props_cached(prim)["texture"] for prim in prims[:3]]
+            self.assertIs(images[0], images[1])
+            self.assertIs(images[0], images[2])
+            np.testing.assert_array_equal(images[0], linear_texture_to_srgb(self.texture))
+
+            # A changed file must be decoded again without modifying old shapes.
+            changed = self.texture.copy()
+            changed[1, 1, 0] = 32
+            Image.fromarray(changed).save(paths[1])
+            updated = visuals.get_material_props_cached(prims[3])["texture"]
+            self.assertIsNot(updated, images[0])
+            np.testing.assert_array_equal(updated, linear_texture_to_srgb(changed))
+            np.testing.assert_array_equal(images[0], linear_texture_to_srgb(self.texture))
 
     def test_missing_opacity_texture_does_not_silently_become_opaque(self):
         source = self._source(opacity_texture="/does/not/exist/alpha.png", opacity_threshold=0.5, double_sided=True)

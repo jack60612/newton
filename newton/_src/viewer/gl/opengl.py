@@ -5,11 +5,14 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import itertools
 import logging
 import os
 import sys
 import warnings
+import weakref
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -19,7 +22,7 @@ from newton import Mesh
 
 from ...exceptions import NewtonWarning
 from ...utils.mesh import compute_vertex_normals
-from ...utils.texture import normalize_texture
+from ...utils.texture import _texture_file_key, load_texture, normalize_texture
 from ..utils import OPAQUE_OPACITY_THRESHOLD
 from .icon import set_window_icon
 from .shaders import (
@@ -137,6 +140,102 @@ def _upload_texture_from_file(gl, texture_image: np.ndarray, *, mipmaps: bool = 
         gl.glGenerateMipmap(gl.GL_TEXTURE_2D)
     gl.glBindTexture(gl.GL_TEXTURE_2D, 0)
     return texture_id
+
+
+class _TextureEntry:
+    """One texture and its owning meshes in a single GL context."""
+
+    def __init__(self, key, texture_id, has_alpha):
+        self.key = key
+        self.texture_id = texture_id
+        self.has_alpha = has_alpha
+        self.references = 1
+        self.files = set()
+
+
+class _TextureCache:
+    """Share uploaded images within a viewer without retaining input arrays."""
+
+    def __init__(self):
+        self._entries = {}
+        self._files = {}
+        self._batch_hashes = None
+
+    @contextmanager
+    def batch(self):
+        # Model population cannot mutate its input arrays while this runs.
+        # Outside this scope mutable log_mesh images are hashed on every update.
+        previous = self._batch_hashes
+        if previous is None:
+            self._batch_hashes = {}
+        try:
+            yield
+        finally:
+            self._batch_hashes = previous
+
+    def _image_key(self, texture, image):
+        if self._batch_hashes is not None and isinstance(texture, np.ndarray):
+            cached = self._batch_hashes.get(id(texture))
+            if cached is not None and cached[0]() is texture:
+                return cached[1]
+        digest = hashlib.blake2b(memoryview(image).cast("B"), digest_size=16).digest()
+        key = (image.shape, image.dtype.str, digest)
+        if self._batch_hashes is not None and isinstance(texture, np.ndarray):
+            self._batch_hashes[id(texture)] = (weakref.ref(texture), key)
+        return key
+
+    def acquire(self, texture, *, mipmaps=True, prefer=None):
+        if texture is None:
+            return None
+        file_key = _texture_file_key(texture)
+        if file_key is not None:
+            # An opacity texture may reuse its albedo texture: the shader samples
+            # the alpha at LOD 0 regardless of the albedo's mipmap filter.
+            if prefer is not None and self._files.get((file_key, True)) is prefer:
+                prefer.references += 1
+                return prefer
+            entry = self._files.get((file_key, mipmaps))
+            if entry is not None:
+                if prefer is not None and prefer.key[:-1] == entry.key[:-1]:
+                    prefer.references += 1
+                    return prefer
+                entry.references += 1
+                return entry
+
+        image = load_texture(texture)
+        if image is None:
+            return None
+        image_key = self._image_key(texture, image)
+        if prefer is not None and prefer.key[:-1] == image_key:
+            prefer.references += 1
+            return prefer
+        key = (*image_key, mipmaps)
+        entry = self._entries.get(key)
+        if entry is None:
+            texture_id = _upload_texture_from_file(RendererGL.gl, image, mipmaps=mipmaps)
+            if not texture_id:
+                return None
+            entry = _TextureEntry(key, texture_id, image.ndim == 3 and image.shape[2] == 4)
+            self._entries[key] = entry
+        else:
+            entry.references += 1
+        if file_key is not None:
+            file_cache_key = (file_key, mipmaps)
+            self._files[file_cache_key] = entry
+            entry.files.add(file_cache_key)
+        return entry
+
+    def release(self, entry):
+        if entry is None:
+            return
+        entry.references -= 1
+        if entry.references:
+            return
+        del self._entries[entry.key]
+        for key in entry.files:
+            if self._files.get(key) is entry:
+                del self._files[key]
+        RendererGL.gl.glDeleteTextures(1, entry.texture_id)
 
 
 @wp.struct
@@ -521,6 +620,7 @@ class MeshGL:
         dynamic=False,
         *,
         enable_cuda_interop=False,
+        texture_cache=None,
     ):
         """Initialize mesh data with vertices and indices."""
         gl = RendererGL.gl
@@ -547,11 +647,12 @@ class MeshGL:
         self.vertices = wp.zeros(num_points, dtype=RenderVertex, device=self.device)
         self.indices = None
         self.normals = None  # scratch buffer used during normal recomputation
+        self._texture_cache = texture_cache if texture_cache is not None else _TextureCache()
+        self._texture_entry = None
+        self._opacity_entry = None
         self.texture_id = None
         self._texture_source = None
-        self._texture_has_alpha = False
         self.opacity_texture_id = None
-        self._owns_opacity_texture = False
         self.opacity_threshold = 0.0
         self.opacity = 1.0
         self._capsule_instancing = False
@@ -648,12 +749,13 @@ class MeshGL:
                 gl.glDeleteBuffers(1, self.vbo)
             if hasattr(self, "ebo"):
                 gl.glDeleteBuffers(1, self.ebo)
-            if self._owns_opacity_texture and self.opacity_texture_id is not None:
-                gl.glDeleteTextures(1, self.opacity_texture_id)
-                self.opacity_texture_id = None
-                self._owns_opacity_texture = False
-            if hasattr(self, "texture_id") and self.texture_id is not None:
-                gl.glDeleteTextures(1, self.texture_id)
+            self._texture_cache.release(self._opacity_entry)
+            self._opacity_entry = None
+            self.opacity_texture_id = None
+            self._texture_cache.release(self._texture_entry)
+            self._texture_entry = None
+            self.texture_id = None
+            self._texture_source = None
         except Exception:
             # Ignore any errors if the GL context has already been torn down
             pass
@@ -810,72 +912,36 @@ class MeshGL:
 
     def update_texture(self, texture=None, *, reuse_texture=False):
         # Only immutable model visuals opt in; ordinary log_mesh calls can
-        # mutate an image in place and must upload it again.
-        if reuse_texture and texture is self._texture_source:
+        # mutate an image in place and must be checked again.
+        source = self._texture_source
+        if isinstance(source, weakref.ReferenceType):
+            source = source()
+        if reuse_texture and texture is source and (texture is not None or self._texture_entry is None):
             return
-        gl = RendererGL.gl
-        texture_image = None
-        if texture is not None:
-            from ...utils.texture import load_texture  # noqa: PLC0415
-
-            texture_image = load_texture(texture)
-
-        if texture_image is None:
-            if self.texture_id is not None:
-                try:
-                    gl.glDeleteTextures(1, self.texture_id)
-                except Exception:
-                    pass
-                self.texture_id = None
-            self._texture_has_alpha = False
-            self._texture_source = texture
-            return
-
-        if self.texture_id is not None:
-            try:
-                gl.glDeleteTextures(1, self.texture_id)
-            except Exception:
-                pass
-            self.texture_id = None
-
-        self._texture_source = None
-        texture_id = _upload_texture_from_file(gl, texture_image)
-        self._texture_has_alpha = texture_image.ndim == 3 and texture_image.shape[2] == 4
-        if texture_id:
-            self.texture_id = texture_id
-        # Cache deterministic rejection, but leave exceptions retryable.
-        self._texture_source = texture
+        entry = self._texture_cache.acquire(texture)
+        self._texture_cache.release(self._texture_entry)
+        self._texture_entry = entry
+        self.texture_id = entry.texture_id if entry is not None else None
+        # Do not keep a separate decoded image alive for every logged mesh.
+        self._texture_source = weakref.ref(texture) if isinstance(texture, np.ndarray) else texture
 
     def set_cutout(self, threshold, texture):
         """Set the authored binary opacity mask for this mesh prototype."""
-        gl = RendererGL.gl
-        if self._owns_opacity_texture and self.opacity_texture_id is not None:
-            gl.glDeleteTextures(1, self.opacity_texture_id)
+        self._texture_cache.release(self._opacity_entry)
+        self._opacity_entry = None
         self.opacity_texture_id = None
-        self._owns_opacity_texture = False
         self.opacity_threshold = 0.0 if threshold is None else float(threshold)
         if self.opacity_threshold <= 0.0 or texture is None:
             return
 
-        same_source = texture is self._texture_source or (
-            isinstance(texture, str) and isinstance(self._texture_source, str) and texture == self._texture_source
-        )
-        if same_source:
-            if self.texture_id is None or not self._texture_has_alpha:
-                raise ValueError("Opacity texture must be an available RGBA image")
-            self.opacity_texture_id = self.texture_id
-            return
-
-        from ...utils.texture import load_texture  # noqa: PLC0415
-
-        image = load_texture(texture)
-        if image is None or image.ndim != 3 or image.shape[2] != 4:
+        entry = self._texture_cache.acquire(texture, mipmaps=False, prefer=self._texture_entry)
+        if entry is None:
             raise ValueError("Opacity texture must be an available RGBA image")
-        texture_id = _upload_texture_from_file(gl, image, mipmaps=False)
-        if not texture_id:
-            raise ValueError("Could not upload opacity texture")
-        self.opacity_texture_id = texture_id
-        self._owns_opacity_texture = True
+        if not entry.has_alpha:
+            self._texture_cache.release(entry)
+            raise ValueError("Opacity texture must be an available RGBA image")
+        self._opacity_entry = entry
+        self.opacity_texture_id = entry.texture_id
 
     def _bind_cutout(self):
         gl = RendererGL.gl
