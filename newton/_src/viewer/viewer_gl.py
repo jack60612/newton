@@ -20,7 +20,7 @@ from ..core.types import Axis, override
 from ..utils.render import copy_rgb_frame_uint8
 from .camera import Camera
 from .gl.frame_cache import FrameCache
-from .gl.opengl import LinesGL, MeshGL, MeshInstancerGL, RendererGL
+from .gl.opengl import LinesGL, MeshGL, MeshInstancerGL, RendererGL, _TextureCache
 from .image_logger import ImageLogger
 from .picking import Picking
 from .plot_logger import PlotLogger
@@ -254,6 +254,7 @@ class ViewerGL(ViewerBase):
         super().__init__()
 
         self.renderer = RendererGL(vsync=vsync, screen_width=width, screen_height=height, headless=headless)
+        self._texture_cache = _TextureCache()
         try:
             self._setup_viewer(headless, paused, num_frames)
         except BaseException:
@@ -906,6 +907,11 @@ class ViewerGL(ViewerBase):
         mesh.backface_culling = not source.double_sided
 
     @override
+    def _populate_shapes(self):
+        with self._texture_cache.batch():
+            super()._populate_shapes()
+
+    @override
     def log_geo(
         self,
         name: str,
@@ -1054,6 +1060,7 @@ class ViewerGL(ViewerBase):
                 backface_culling=backface_culling,
                 dynamic=dynamic,
                 enable_cuda_interop=self._cuda_interop_enabled(cuda_interop_category),
+                texture_cache=self._texture_cache,
             )
             if existing is not None:
                 replacement.color = existing.color

@@ -43,6 +43,18 @@ def _resolve_file_url(path: str) -> str:
     return unquote(parsed.path)
 
 
+def _texture_file_key(texture: str | os.PathLike[str] | np.ndarray | None) -> tuple | None:
+    """Identify the current version of a local texture file, if it is stat-able."""
+    if not isinstance(texture, (str, os.PathLike)):
+        return None
+    path = os.path.abspath(_resolve_file_url(os.fspath(texture)))
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return (path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+
+
 def _is_usd_package_path(path: str) -> bool:
     """Return whether *path* addresses an asset inside a USD package (e.g. ``scene.usdz[tex.png]``)."""
     # Cheap bracket check first so the pxr import is only paid for real packages.

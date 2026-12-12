@@ -75,6 +75,7 @@ class _UsdVisuals:
     def __init__(self, stage: Usd.Stage):
         self.stage = stage
         self.material_props_cache: dict[str, dict[str, Any]] = {}
+        self._color_texture_cache = usd._ColorTextureCache()
         self.mesh_cache: dict[tuple[str, bool, bool], Mesh] = {}
         self.material_mesh_cache: dict[tuple[str | None, ...], Mesh] = {}
         self.uv_primvar_name_cache: dict[str, str | None] = {}
@@ -85,7 +86,8 @@ class _UsdVisuals:
         """Get material properties with caching to avoid repeated traversal."""
         prim_path = str(prim.GetPath())
         if prim_path not in self.material_props_cache:
-            self.material_props_cache[prim_path] = usd.resolve_material_properties_for_prim(prim)
+            with usd._cache_color_textures(self._color_texture_cache):
+                self.material_props_cache[prim_path] = usd.resolve_material_properties_for_prim(prim)
         return self.material_props_cache[prim_path]
 
     def _get_geometry_key(self, prim: Usd.Prim, load_uvs: bool) -> tuple[str, str | None]:
@@ -310,7 +312,7 @@ class _UsdVisuals:
         if len(face_counts) == 0 or np.any(face_counts < 3):
             return []
 
-        subset_props = [(str(subset.GetPath()), usd.resolve_material_properties_for_prim(subset)) for subset in subsets]
+        subset_props = [(str(subset.GetPath()), self.get_material_props_cached(subset)) for subset in subsets]
         # Instance proxies of one prototype mesh share subset topology, so instances resolving
         # the same materials share their render meshes. Materials can still differ per instance.
         cache_key = None
