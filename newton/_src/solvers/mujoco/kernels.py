@@ -4510,6 +4510,7 @@ def reset_world_buffers_kernel(
     xfrc_applied: wp.array2d[wp.spatial_vector],
     held_target_q: wp.array2d[wp.float32],
     held_target_qd: wp.array2d[wp.float32],
+    overflow: wp.array[wp.int32],
 ):
     """Zero the persistent MuJoCo buffers for the worlds selected by ``world_mask``.
 
@@ -4534,6 +4535,8 @@ def reset_world_buffers_kernel(
         act[worldid, i] = 0.0
     if i < xfrc_applied.shape[1]:
         xfrc_applied[worldid, i] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    if i == 0 and overflow:
+        overflow[worldid] = 0
 
 
 @wp.kernel(enable_backward=False)
@@ -4684,6 +4687,117 @@ def copy_qvel_and_detect_tree_change_kernel(
     if wp.abs(value - current) > tolerance * wp.max(1.0, wp.abs(current)):
         wp.atomic_max(tree_changed, worldid, treeid, 1)
         qvel[worldid, i] = value
+
+
+@wp.func
+def _sleep_fk_body_changed(
+    body: int,
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    previous_q: wp.array[wp.transform],
+    previous_qd: wp.array[wp.spatial_vector],
+) -> bool:
+    if body < 0:
+        return False
+    position = wp.transform_get_translation(body_q[body])
+    previous_position = wp.transform_get_translation(previous_q[body])
+    rotation = wp.transform_get_rotation(body_q[body])
+    previous_rotation = wp.transform_get_rotation(previous_q[body])
+    for k in range(3):
+        if wp.cast(position[k], wp.int32) != wp.cast(previous_position[k], wp.int32):
+            return True
+    for k in range(4):
+        if wp.cast(rotation[k], wp.int32) != wp.cast(previous_rotation[k], wp.int32):
+            return True
+    for k in range(6):
+        if wp.cast(body_qd[body][k], wp.int32) != wp.cast(previous_qd[body][k], wp.int32):
+            return True
+    return False
+
+
+@wp.func_native(
+    snippet="""
+#if defined(__CUDA_ARCH__)
+    return __any_sync(0xffffffffu, changed);
+#else
+    return changed;
+#endif
+"""
+)
+def _sleep_fk_any_lane(changed: bool) -> bool:
+    ...
+
+
+@wp.kernel(enable_backward=False)
+def build_sleep_fk_mask_kernel(
+    joints_per_world: int,
+    articulation_start: wp.array[int],
+    articulation_end: wp.array[int],
+    joint_order: wp.array[int],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_treeid: wp.array[int],
+    tree_awake: wp.array2d[int],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    valid: wp.array[int],
+    previous_joint_q: wp.array[float],
+    previous_joint_qd: wp.array[float],
+    previous_body_q: wp.array[wp.transform],
+    previous_body_qd: wp.array[wp.spatial_vector],
+    mask: wp.array[bool],
+):
+    """Select articulations whose FK inputs or outputs changed, or contain an awake tree."""
+    articulation, lane = wp.tid()
+    changed = valid[0] == 0
+    for k in range(articulation_start[articulation] + lane, articulation_end[articulation], 32):
+        joint = k
+        if joint_order:
+            joint = joint_order[k]
+        if not changed:
+            tree = joint_treeid[joint]
+            if tree == -2:
+                # An unrepresented Newton body cannot be classified from MuJoCo's sleep arrays.
+                changed = True
+            elif tree >= 0 and tree_awake[joint // joints_per_world, tree] != 0:
+                changed = True
+        for q in range(joint_q_start[joint], joint_q_start[joint + 1]):
+            value = joint_q[q]
+            if not changed and wp.cast(value, wp.int32) != wp.cast(previous_joint_q[q], wp.int32):
+                changed = True
+            previous_joint_q[q] = value
+        for qd in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
+            value = joint_qd[qd]
+            if not changed and wp.cast(value, wp.int32) != wp.cast(previous_joint_qd[qd], wp.int32):
+                changed = True
+            previous_joint_qd[qd] = value
+        if not changed:
+            if _sleep_fk_body_changed(joint_child[joint], body_q, body_qd, previous_body_q, previous_body_qd):
+                changed = True
+            elif _sleep_fk_body_changed(joint_parent[joint], body_q, body_qd, previous_body_q, previous_body_qd):
+                changed = True
+    changed = _sleep_fk_any_lane(changed)
+    if lane == 0:
+        mask[articulation] = changed
+
+
+@wp.kernel(enable_backward=False)
+def snapshot_sleep_fk_bodies_kernel(
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    previous_q: wp.array[wp.transform],
+    previous_qd: wp.array[wp.spatial_vector],
+    valid: wp.array[int],
+):
+    body = wp.tid()
+    previous_q[body] = body_q[body]
+    previous_qd[body] = body_qd[body]
+    if body == 0:
+        valid[0] = 1
 
 
 @wp.kernel(enable_backward=False)
