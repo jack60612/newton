@@ -91,6 +91,7 @@ from .kernels import (
     apply_mjc_particle_f_kernel,
     apply_mjc_qfrc_kernel,
     build_ref_q_kernel,
+    build_sleep_fk_mask_kernel,
     capture_actuator_dampratio_kernel,
     check_sleep_state_sync_kernel,
     clear_flag_if_world_selected_kernel,
@@ -124,6 +125,7 @@ from .kernels import (
     resolve_actuator_dampratio_invweight_kernel,
     resolve_actuator_dampratio_kernel,
     restore_sleeping_state_kernel,
+    snapshot_sleep_fk_bodies_kernel,
     sync_ball_qpos_spring_kernel,
     sync_qpos0_kernel,
     sync_site_xposes_kernel,
@@ -4958,6 +4960,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._sleep_tree_changed: wp.array2d[wp.int32] | None = None
         self._sleep_already_synced_asleep: wp.array[wp.int32] | None = None
         self._sleep_should_sync: wp.array[wp.int32] | None = None
+        self._sleep_fk_joint_treeid: wp.array[wp.int32] | None = None
+        self._sleep_fk_mask: wp.array[wp.bool] | None = None
+        self._sleep_fk_valid: wp.array[wp.int32] | None = None
+        self._sleep_fk_joint_q: wp.array[wp.float32] | None = None
+        self._sleep_fk_joint_qd: wp.array[wp.float32] | None = None
+        self._sleep_fk_body_q: wp.array[wp.transform] | None = None
+        self._sleep_fk_body_qd: wp.array[wp.spatial_vector] | None = None
         self._initial_tree_asleep: wp.array[wp.int32] | None = None
         self._initial_tree_awake: wp.array[wp.int32] | None = None
         self._initial_body_awake: wp.array[wp.int32] | None = None
@@ -5641,6 +5650,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         state: State,
         world_mask: wp.array[wp.bool] | None = None,
         flags: StateFlags | int | None = None,
+        *,
+        preserve_sleep: bool = False,
     ) -> None:
         """Reset joint state to model defaults and clear MuJoCo's internal buffers.
 
@@ -5673,9 +5684,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         is not 1, that per-step sync is disabled or sparse, so the reset joint
         coordinates are pushed into ``qpos`` / ``qvel`` immediately for the
         selected worlds.
-        When sleeping is enabled, reset synchronizes immediately, rebuilds
-        MuJoCo Warp's cached position- and velocity-dependent data, and restores
-        the initial sleep state in the selected worlds.
+        When sleeping is enabled, reset synchronizes immediately and rebuilds
+        MuJoCo Warp's cached position- and velocity-dependent data. By default it
+        restores the initial sleep state in the selected worlds. ``preserve_sleep``
+        instead retains the current sleep state, while waking any sleeping island
+        whose coordinates or velocity were edited.
 
         Args:
             state: The simulation state to reset (modified in place).
@@ -5687,6 +5700,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             flags: Optional :class:`~newton.StateFlags` bitmask controlling which
                 joint-state quantities are reset. If ``None``, all are reset.
                 The internal MuJoCo buffers are always cleared regardless.
+            preserve_sleep: Preserve sleep bookkeeping instead of restoring the
+                model's initial sleep state. Edited sleeping islands still wake.
         """
         if state is None:
             raise ValueError("'state' argument is required.")
@@ -5773,18 +5788,26 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         wp.launch(
             reset_world_buffers_kernel,
             dim=(d.nworld, buffer_dim),
-            inputs=[world_mask, *buffers],
+            inputs=[world_mask, *buffers, d.overflow if self.enable_sleeping else None],
             device=self.model.device,
         )
         if self.enable_sleeping:
-            self._wake_sleeping_worlds(world_mask, clear_overflow=True)
+            if not preserve_sleep:
+                self._wake_sleeping_worlds(world_mask, clear_overflow=True)
             self._update_mjc_data(d, self.model, state, world_mask=world_mask)
-            # Sleeping trees retain derived state, so rebuild it at the reset
-            # coordinates before restoring the initial sleep bookkeeping.
+            # Rebuild the changed islands' derived state before restoring sleep
+            # bookkeeping. In preservation mode, fwd_position also propagates
+            # any wakes from authored coordinates, contacts, and constraints.
+            # Sleeping islands retain their mass and discrete-metric factors:
+            # initialize them while awake, before restoring a saved sleep state.
+            from mujoco_warp._src import derivative
+
             with wp.ScopedDevice(self.model.device), self._scoped_mujoco_warp_execution():
-                self._mujoco_warp.fwd_position(self.mjw_model, d, factorize=False)
+                self._mujoco_warp.fwd_position(self.mjw_model, d)
                 self._mujoco_warp.fwd_velocity(self.mjw_model, d)
-            self._restore_initial_sleeping_state(world_mask, clear_overflow=True)
+                derivative.eff_actuation(self.mjw_model, d)
+            if not preserve_sleep:
+                self._restore_initial_sleeping_state(world_mask, clear_overflow=True)
 
     def _capture_initial_sleeping_state(self) -> None:
         """Capture the template world's initial sleep bookkeeping."""
@@ -5876,6 +5899,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 outputs=[self._sleep_already_synced_asleep],
                 device=self.model.device,
             )
+        if self._sleep_fk_valid is not None:
+            wp.launch(
+                clear_flag_if_world_selected_kernel,
+                dim=1,
+                inputs=[world_mask],
+                outputs=[self._sleep_fk_valid],
+                device=self.model.device,
+            )
 
     def _wake_sleeping_worlds(
         self,
@@ -5925,6 +5956,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 dim=1,
                 inputs=[world_mask],
                 outputs=[self._sleep_already_synced_asleep],
+                device=self.model.device,
+            )
+        if self._sleep_fk_valid is not None:
+            wp.launch(
+                clear_flag_if_world_selected_kernel,
+                dim=1,
+                inputs=[world_mask],
+                outputs=[self._sleep_fk_valid],
                 device=self.model.device,
             )
 
@@ -7051,6 +7090,25 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
         mujoco_attrs = getattr(model, "mujoco", None)
         dof_ref = getattr(mujoco_attrs, "dof_ref", None) if mujoco_attrs is not None else None
+        sleep_fk = (
+            skip_if_asleep
+            and is_mjwarp
+            and self.enable_sleeping
+            and state is state_prev
+            and self.mjw_model is not None
+            and model.device.is_cuda
+            and self.mjw_model.opt.graph_conditional
+            and self._sleep_fk_joint_treeid is not None
+            and not model.requires_grad
+            and not state.joint_q.requires_grad
+            and not state.joint_qd.requires_grad
+            and not state.body_q.requires_grad
+            and not state.body_qd.requires_grad
+            and not model.joint_X_p.requires_grad
+            and not model.joint_X_c.requires_grad
+            and not model.joint_axis.requires_grad
+            and not model.body_com.requires_grad
+        )
 
         def _sync_state():
             wp.launch(
@@ -7095,7 +7153,49 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     device=model.device,
                 )
 
-            eval_fk(model, state.joint_q, state.joint_qd, state)
+            if sleep_fk:
+                wp.launch(
+                    build_sleep_fk_mask_kernel,
+                    dim=(model.articulation_count, 32),
+                    inputs=[
+                        joints_per_world,
+                        model.articulation_start,
+                        model.articulation_end,
+                        model._fk_joint_order,
+                        model.joint_parent,
+                        model.joint_child,
+                        model.joint_q_start,
+                        model.joint_qd_start,
+                        self._sleep_fk_joint_treeid,
+                        mj_data.tree_awake,
+                        state.joint_q,
+                        state.joint_qd,
+                        state.body_q,
+                        state.body_qd,
+                        self._sleep_fk_valid,
+                    ],
+                    outputs=[
+                        self._sleep_fk_joint_q,
+                        self._sleep_fk_joint_qd,
+                        self._sleep_fk_body_q,
+                        self._sleep_fk_body_qd,
+                        self._sleep_fk_mask,
+                    ],
+                    device=model.device,
+                    block_dim=32,
+                )
+                eval_fk(model, state.joint_q, state.joint_qd, state, mask=self._sleep_fk_mask)
+                wp.launch(
+                    snapshot_sleep_fk_bodies_kernel,
+                    dim=model.body_count,
+                    inputs=[state.body_q, state.body_qd],
+                    outputs=[self._sleep_fk_body_q, self._sleep_fk_body_qd, self._sleep_fk_valid],
+                    device=model.device,
+                )
+            else:
+                if self._sleep_fk_valid is not None:
+                    self._sleep_fk_valid.zero_()
+                eval_fk(model, state.joint_q, state.joint_qd, state)
 
         if (
             skip_if_asleep
@@ -10322,6 +10422,24 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     body_to_newton_template[mjc_body] = newton_body % bodies_per_world
             mjc_body_to_newton_np = self._tile_world_mapping(body_to_newton_template, nworld, bodies_per_world)
             self.mjc_body_to_newton = wp.array(mjc_body_to_newton_np, dtype=wp.int32)
+            if self.enable_sleeping and model.world_count == nworld and model.articulation_count and model.body_count:
+                # -2 means an unrepresented Newton body; always recompute its articulation.
+                # -1 is a MuJoCo static body and still participates in input-change checks.
+                body_treeid = np.full(model.body_count, -2, dtype=np.int32)
+                for world in range(nworld):
+                    for mj_body, newton_body in enumerate(mjc_body_to_newton_np[world]):
+                        if newton_body >= 0:
+                            body_treeid[newton_body] = self.mj_model.body_treeid[mj_body]
+                joint_treeid = np.full(model.joint_count, -2, dtype=np.int32)
+                mapped_child = (joint_child >= 0) & (joint_child < model.body_count)
+                joint_treeid[mapped_child] = body_treeid[joint_child[mapped_child]]
+                self._sleep_fk_joint_treeid = wp.array(joint_treeid, dtype=wp.int32, device=model.device)
+                self._sleep_fk_mask = wp.empty(model.articulation_count, dtype=wp.bool, device=model.device)
+                self._sleep_fk_valid = wp.zeros(1, dtype=wp.int32, device=model.device)
+                self._sleep_fk_joint_q = wp.empty_like(model.joint_q)
+                self._sleep_fk_joint_qd = wp.empty_like(model.joint_qd)
+                self._sleep_fk_body_q = wp.empty_like(model.body_q)
+                self._sleep_fk_body_qd = wp.empty_like(model.body_qd)
 
             # Common variables for mapping creation
             njnt = self.mj_model.njnt
