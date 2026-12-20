@@ -8149,14 +8149,15 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             return []
         selected = set(map(int, selected_shapes))
         candidates = set()
-        for shape_a, shape_b in model.shape_collision_filter_pairs_array():
-            if shape_a not in selected or shape_b not in selected:
-                continue
-            body_a, body_b = int(shape_body[shape_a]), int(shape_body[shape_b])
-            if body_a < 0 <= body_b:
-                candidates.add((int(shape_a), body_b))
-            elif body_b < 0 <= body_a:
-                candidates.add((int(shape_b), body_a))
+        for chunk in model._shape_collision_filter_pairs.iter_chunks():
+            for shape_a, shape_b in chunk:
+                if shape_a not in selected or shape_b not in selected:
+                    continue
+                body_a, body_b = int(shape_body[shape_a]), int(shape_body[shape_b])
+                if body_a < 0 <= body_b:
+                    candidates.add((int(shape_a), body_b))
+                elif body_b < 0 <= body_a:
+                    candidates.add((int(shape_b), body_a))
         candidates = sorted(candidates)
         pairs = []
         counts = []
@@ -8305,10 +8306,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             filter_pairs = np.column_stack((selected_shapes[shape_a], selected_shapes[shape_b]))
             filter_pairs = filter_pairs[model.shape_collision_filter_mask(filter_pairs)]
         else:
-            filter_pairs = model.shape_collision_filter_pairs_array()
             selected = np.zeros(model.shape_count, dtype=bool)
             selected[selected_shapes] = True
-            filter_pairs = filter_pairs[selected[filter_pairs[:, 0]] & selected[filter_pairs[:, 1]]]
+            chunks = []
+            for pairs in model._shape_collision_filter_pairs.iter_chunks():
+                matching = pairs[selected[pairs[:, 0]] & selected[pairs[:, 1]]]
+                if len(matching):
+                    chunks.append(matching)
+            filter_pairs = np.concatenate(chunks) if chunks else np.empty((0, 2), dtype=np.int32)
         if filter_pairs.shape[0] == 0:
             return True
 
@@ -9431,7 +9436,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 compile_layout_collision_exceptions(
                     model,
                     collision_layout,
-                    use_geom_excludes=not self.use_mujoco_cpu,
+                    use_geom_excludes=not self.use_mujoco_cpu and target_filename is None,
+                    reserve_flex_bit=len(selected_particles) > 0,
                 )
             )
             filtered_static_shapes = {shape for shape, _ in static_body_filters}
@@ -9439,7 +9445,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         if compiled_masks is not None:
             compiled_collision_type = np.zeros(model.shape_count, dtype=np.uint32)
             compiled_collision_affinity = np.zeros(model.shape_count, dtype=np.uint32)
-            if compiled_masks.exact:
+            if compiled_masks.exact or use_pair_filters:
                 compiled_collision_type[colliding_shapes] = compiled_masks.collision_type
                 compiled_collision_affinity[colliding_shapes] = compiled_masks.collision_affinity
             elif colored_masks is not None:
@@ -9702,7 +9708,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 if newton_body_id < 0 and shape in filtered_static_shapes:
                     # Keep the geom's world transform and Newton identity. Only
                     # its native contact-filter owner changes; sites stay world-owned.
-                    geom_body = spec.worldbody.add_body(name=f"static_shape_{shape}")
+                    static_name = f"__newton_static_shape_{shape}"
+                    body_name_counts[static_name] = 1
+                    geom_body = spec.worldbody.add_body(name=static_name)
+                    geom_params["mass"] = 0.0
                     mj_bodies.append(geom_body)
                     static_shape_bodies[shape] = geom_body
                 geom_body.add_geom(**geom_params)
@@ -11183,8 +11192,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # Determine nworld for mapping dimensions
             nworld = model.world_count if separate_worlds else 1
             batch_sizes = dict.fromkeys(_MJW_BATCHED_MODEL_FIELDS, nworld) if nworld > 1 else None
-            if batch_sizes is not None and len(generated_pair_ids):
-                batch_sizes.update(geom_adhesion=nworld, pair_adhesion=nworld)
+            if batch_sizes is not None:
+                batch_sizes["geom_adhesion"] = nworld
+                if len(generated_pair_ids):
+                    batch_sizes["pair_adhesion"] = nworld
             mjc_geom_exclude_pairs: np.ndarray | None = None
             if geom_exclude_shape_pairs:
                 shape_to_mjc_geom = {shape: geom_idx for geom_idx, shape in geom_to_shape_idx.items()}
@@ -11580,7 +11591,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         _structural_constraint_rows(self.mj_model)
                         + per_world_contact_max * constraint_rows_per_contact,
                     )
-            elif njmax is None or nconmax is None:
+            elif (njmax is None or nconmax is None) and not self.mj_model.nflex:
                 scene_njmax, scene_nconmax = _scene_constraint_capacity(self.mj_model, self.mjw_model)
                 if njmax is None:
                     njmax = scene_njmax
@@ -11725,6 +11736,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mj_model.jnt_actfrcrange[:] = self.mjw_model.jnt_actfrcrange.numpy()[0]
 
             if target_filename:
+                if generated_pair_entries:
+                    for pair in generated_pair_entries:
+                        pair.condim = int(self.mj_model.pair_dim[pair.id])
+                    for field in ("solref", "solreffriction", "solimp", "friction", "margin", "gap", "adhesion"):
+                        values = getattr(self.mjw_model, f"pair_{field}").numpy()[0]
+                        for pair in generated_pair_entries:
+                            setattr(pair, field, values[pair.id])
                 # Only persist ``solreflimit`` for ``SOLREF_MODE_RAW`` joints
                 # (authored MuJoCo values). For ``SOLREF_MODE_FORCE_SPACE``
                 # the runtime ``jnt_solref`` is the post-``factor`` value;
