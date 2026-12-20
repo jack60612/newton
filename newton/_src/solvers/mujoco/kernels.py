@@ -3722,7 +3722,6 @@ def create_update_derived_pair_properties_kernel():
         pair_geom2: wp.array[int],
         geom_condim: wp.array[int],
         geom_priority: wp.array[int],
-        geom_solmix: wp.array2d[float],
         geom_solref: wp.array2d[wp.vec2],
         geom_solimp: wp.array2d[vec5],
         geom_friction: wp.array2d[wp.vec3],
@@ -3744,7 +3743,6 @@ def create_update_derived_pair_properties_kernel():
         _dim, friction, solref, solreffriction, solimp, adhesion = wp.static(_import_contact_material_fn())(
             geom_condim,
             geom_priority,
-            geom_solmix,
             geom_solref,
             geom_solimp,
             geom_friction,
@@ -3993,8 +3991,7 @@ def _sleep_fk_body_changed(
 #endif
 """
 )
-def _sleep_fk_any_lane(changed: bool) -> bool:
-    ...
+def _sleep_fk_any_lane(changed: bool) -> bool: ...
 
 
 @wp.kernel(enable_backward=False)

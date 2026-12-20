@@ -12070,7 +12070,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             device=self.model.device,
         )
         if self.use_mujoco_cpu:
-            for name in ("geom_friction", "geom_solref", "geom_solimp", "geom_solmix", "geom_margin", "geom_gap"):
+            for name in ("geom_friction", "geom_solref", "geom_solimp", "geom_margin", "geom_gap"):
                 getattr(self.mj_model, name)[:] = getattr(self.mjw_model, name).numpy()[0]
 
     def _update_site_properties(self) -> None:
@@ -12422,7 +12422,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 m.pair_geom2,
                 m.geom_condim,
                 m.geom_priority,
-                m.geom_solmix,
                 m.geom_solref,
                 m.geom_solimp,
                 m.geom_friction,
