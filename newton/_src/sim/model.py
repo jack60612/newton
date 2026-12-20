@@ -284,6 +284,11 @@ class _ShapeCollisionFilterPairs(AbstractSet[tuple[int, int]]):
         in_range = index < self._packed.shape[0]
         return in_range & (self._packed[np.minimum(index, self._packed.shape[0] - 1)] == codes)
 
+    def iter_chunks(self, chunk_size: int = 16384) -> Iterator[np.ndarray]:
+        """Yield canonical pairs in bounded chunks without caching the full array."""
+        for start in range(0, self._packed.shape[0], chunk_size):
+            yield _unpack_shape_pair_codes(self._packed[start : start + chunk_size])
+
     def pairs_array(self) -> np.ndarray:
         """Canonical pairs sorted lexicographically, shape [pair_count, 2].
 
