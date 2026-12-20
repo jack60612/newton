@@ -4392,6 +4392,8 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
         )
         signatures = (np.minimum(ba, bb) << 16) + np.maximum(ba, bb)
         actual = masks & native_eligible & ~np.isin(signatures, mj.exclude_signature)
+        geom_signatures = (ga.astype(np.int64) << 32) | gb
+        actual &= ~np.isin(geom_signatures, solver.mjw_model.geom_exclude_signature.numpy())
         pairs = {tuple(sorted((int(a), int(b)))) for a, b in zip(mj.pair_geom1, mj.pair_geom2, strict=True)}
         actual |= np.array([(int(a), int(b)) in pairs for a, b in zip(ga, gb, strict=True)])
         self.assertTrue(np.any(allowed))
