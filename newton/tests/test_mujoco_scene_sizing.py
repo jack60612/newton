@@ -38,7 +38,7 @@ class TestMuJoCoSceneSizing(unittest.TestCase):
         self.assertEqual(_contact_points(model, 1, 2), 0)
         with wp.ScopedDevice("cpu"):
             device_model = mujoco_warp.put_model(model)
-            candidates = len(device_model.nxn_filtered_index.numpy())
+            candidates = device_model.nxn_geom_pair_filtered.shape[0]
             self.assertGreater(candidates, 0)
             rows, contacts = _scene_constraint_capacity(model, device_model)
             self.assertEqual(rows, 1)
