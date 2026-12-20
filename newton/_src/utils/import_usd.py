@@ -528,7 +528,13 @@ def parse_usd(
         joint_ordering: The ordering of the joints in the simulation. Can be either "bfs" or "dfs" for breadth-first or depth-first search, or ``None`` to keep joints in the order in which they appear in the USD; an articulation that is split into several parts lists its joints part by part, the part attached to the world first. Default is "dfs".
         bodies_follow_joint_ordering: If True, the bodies are added to the builder in the same order as the joints (parent then child body). Otherwise, bodies are added in the order they appear in the USD. Default is True.
         skip_mesh_approximation: If True, mesh approximation is skipped. Otherwise, meshes are approximated according to the ``physics:approximation`` attribute defined on the UsdPhysicsMeshCollisionAPI (if it is defined), using the settings from :attr:`~newton.ModelBuilder.default_mesh_approximation_cfg`. Default is False.
-        load_sites: If True, sites (prims with ``NewtonSiteAPI`` or ``MjcSiteAPI``) are loaded as non-colliding reference points. If False, sites are ignored. Default is True.
+        load_sites: If True, sites (prims with ``NewtonSiteAPI`` or ``MjcSiteAPI``) are loaded as non-colliding
+            reference points. If False, sites are ignored. Default is True.
+            Sites with effective USD visibility ``invisible`` (including inherited visibility) or effective
+            purpose ``guide`` or ``render`` are hidden. Sites that are not effectively invisible and have
+            purpose ``default`` or ``proxy`` are marked visible. Hidden imported sites retain the
+            :attr:`~newton.ShapeFlags.SITE` flag and can be used as sensor frames.
+            Sites are loaded independently of the visual-shape loading options.
         load_cameras: If True, perspective ``UsdGeom.Camera`` prims are added as model cameras
             (see :meth:`~newton.ModelBuilder.add_camera`), attached to their nearest imported rigid-body
             ancestor or fixed in the world. A camera rendered by one ``UsdRender.Product`` has its aperture
@@ -1349,7 +1355,6 @@ def parse_usd(
                     hz=side_lengths[2] / 2,
                     cfg=visual_shape_cfg_for_prim,
                     color=shape_color,
-                    as_site=is_site,
                     label=path_name,
                     **shape_visual_kwargs,
                 )
@@ -1363,7 +1368,6 @@ def parse_usd(
                     radius=radius,
                     cfg=visual_shape_cfg_for_prim,
                     color=shape_color,
-                    as_site=is_site,
                     label=path_name,
                     **shape_visual_kwargs,
                 )
@@ -1396,7 +1400,6 @@ def parse_usd(
                     half_height=half_height,
                     cfg=visual_shape_cfg_for_prim,
                     color=shape_color,
-                    as_site=is_site,
                     label=path_name,
                     **shape_visual_kwargs,
                 )
@@ -1414,7 +1417,6 @@ def parse_usd(
                     half_height=half_height,
                     cfg=visual_shape_cfg_for_prim,
                     color=shape_color,
-                    as_site=is_site,
                     label=path_name,
                     **shape_visual_kwargs,
                 )
@@ -1432,7 +1434,6 @@ def parse_usd(
                     half_height=half_height,
                     cfg=visual_shape_cfg_for_prim,
                     color=shape_color,
-                    as_site=is_site,
                     label=path_name,
                     **shape_visual_kwargs,
                 )
