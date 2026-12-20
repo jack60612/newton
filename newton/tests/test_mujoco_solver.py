@@ -4879,24 +4879,24 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
             x = 0.0 if group <= 2 else 10.0 * group
             body = builder.add_body(xform=wp.transform((x, 0.0, 0.0), wp.quat_identity()))
             cfg = newton.ModelBuilder.ShapeConfig(collision_group=group, gap=0.0)
-            group_shapes.append(builder.add_shape_sphere(body, radius=0.1, cfg=cfg))
-            if group == 1:
-                allowed = builder.add_shape_sphere(body, radius=0.1, cfg=cfg)
+            group_shapes.append([builder.add_shape_sphere(body, radius=0.1, cfg=cfg) for _ in range(8)])
         static = builder.add_shape_sphere(
             -1,
             xform=wp.transform((0.0, 0.0, 0.15), wp.quat_identity()),
             radius=0.1,
             cfg=newton.ModelBuilder.ShapeConfig(collision_group=-1, gap=0.0),
         )
-        builder.add_shape_collision_filter_pair(static, group_shapes[0])
+        builder.add_shape_collision_filter_pair(static, group_shapes[0][0])
         model = builder.finalize(device="cuda:0")
         solver = SolverMuJoCo(model, use_mujoco_contacts=True)
         mujoco_warp.forward(solver.mjw_model, solver.mjw_data)
         count = int(solver.mjw_data.nacon.numpy()[0])
         mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
         actual = {tuple(sorted(map(int, mapping[pair]))) for pair in solver.mjw_data.contact.geom.numpy()[:count]}
-        self.assertEqual(actual, {tuple(sorted((static, allowed))), tuple(sorted((static, group_shapes[1])))})
-        self.assertEqual(count, 2)
+        expected = {tuple(sorted((static, shape))) for shapes in group_shapes[:2] for shape in shapes}
+        expected.remove(tuple(sorted((static, group_shapes[0][0]))))
+        self.assertEqual(actual, expected)
+        self.assertEqual(count, len(expected))
 
     def test_large_static_exception_layout_bounds_memory(self):
         """Compile a large static layout without a quadratic slot-pair allocation."""
