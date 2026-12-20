@@ -6013,6 +6013,28 @@ def Xform "World"
                 self.assertEqual(len(value), 1)  # ONCE frequency
                 self.assertEqual(value[0], expected_int)
 
+    @requires("pxr.Usd", *MUJOCO_MODULES)
+    def test_mujoco_speculative_flag_reaches_native_model(self):
+        """A scene-authored speculative flag reaches the compiled MuJoCo option."""
+        from pxr import Sdf, Usd, UsdGeom, UsdPhysics
+
+        mujoco, _ = SolverMuJoCo.import_mujoco()
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                stage = Usd.Stage.CreateInMemory()
+                UsdGeom.Xform.Define(stage, "/World")
+                scene = UsdPhysics.Scene.Define(stage, "/World/PhysicsScene")
+                scene.GetPrim().CreateAttribute("mjc:flag:speculative", Sdf.ValueTypeNames.Bool).Set(enabled)
+                body = UsdGeom.Sphere.Define(stage, "/World/Body")
+                UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
+                UsdPhysics.CollisionAPI.Apply(body.GetPrim())
+                builder = newton.ModelBuilder()
+                SolverMuJoCo.register_custom_attributes(builder)
+                builder.add_usd(stage)
+                solver = SolverMuJoCo(builder.finalize(device="cpu"), use_mujoco_cpu=True)
+                flag = int(mujoco.mjtEnableBit.mjENBL_SPECULATIVE)
+                self.assertEqual(bool(solver.mj_model.opt.enableflags & flag), enabled)
+
     @requires("pxr.Usd")
     def test_parse_mujoco_options_disabled(self):
         """Test that MuJoCo options from PhysicsScene are not parsed when parse_mujoco_options=False."""

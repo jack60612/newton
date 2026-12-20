@@ -1070,7 +1070,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         "island",
         "multiccd",
     )
-    _ENABLE_FLAGS = ("energy", "invdiscrete")
+    _ENABLE_FLAGS = ("energy", "invdiscrete", "speculative")
     _FLAG_DEFAULTS = dict.fromkeys(_DISABLE_FLAGS, True) | dict.fromkeys((*_ENABLE_FLAGS, "multiccd"), False)
 
     class CtrlType(IntEnum):
