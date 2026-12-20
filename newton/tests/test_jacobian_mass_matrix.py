@@ -815,89 +815,278 @@ def test_articulation_view_api(test, device):
     test.assertNotEqual(H2_np[1, 0, 0], 0.0)
 
 
-def test_articulation_view_layout_excludes_unrelated_articulations(test, device):
-    """View-layout J/H hold only the view's articulations, sized by the view, not the model maxima.
-
-    Each world holds a 2-link robot, a larger 5-link plant and free bodies; the model-wide
-    layout sizes every row by the plant and counts every articulation of every world.
-    """
-    world = newton.ModelBuilder()
-
-    def chain(label, links, x):
-        joints, parent = [], -1
-        for i in range(links):
-            body = world.add_link(xform=wp.transform(wp.vec3(x, 0.0, 0.3 * i), wp.quat_identity()), mass=1.0 + i)
-            world.add_shape_box(body=body, hx=0.05, hy=0.05, hz=0.1)
-            joints.append(
-                world.add_joint_revolute(
-                    parent=parent,
-                    child=body,
-                    axis=wp.vec3(0.0, 1.0, 0.0) if i % 2 else wp.vec3(1.0, 0.0, 0.0),
-                    parent_xform=wp.transform(wp.vec3(x, 0.0, 0.0) if parent < 0 else wp.vec3(0.0, 0.0, 0.3)),
-                    child_xform=wp.transform_identity(),
+def _build_view_layout_model(device, *, requires_grad=False):
+    """Build worlds with interleaved selected and unrelated heterogeneous chains."""
+    scene = newton.ModelBuilder()
+    orders = (
+        (("robot_a", 2), ("plant", 8), ("robot_b", 3), ("small", 1)),
+        (("plant", 8), ("robot_a", 2), ("small", 1), ("robot_b", 3)),
+        (("robot_a", 2), ("robot_b", 3), ("plant", 8), ("small", 1)),
+    )
+    for order in orders:
+        world = newton.ModelBuilder()
+        for art, (label, count) in enumerate(order):
+            joints = []
+            parent = -1
+            for i in range(count):
+                body = world.add_link(mass=1.0 + i * 0.2, label=f"{label}/link_{i}")
+                world.add_shape_box(body=body, hx=0.05, hy=0.04, hz=0.1)
+                joints.append(
+                    world.add_joint_revolute(
+                        parent=parent,
+                        child=body,
+                        axis=(1.0, 0.0, 0.0) if i % 2 else (0.0, 1.0, 0.0),
+                        parent_xform=wp.transform((float(art), 0.0, 0.0) if parent < 0 else (0.0, 0.0, 0.3)),
+                        label=f"{label}/joint_{i}",
+                    )
                 )
+                parent = body
+            world.add_articulation(joints, label=label)
+        scene.add_world(world)
+    scene.joint_armature = [0.01 * (i + 1) for i in range(scene.joint_dof_count)]
+    return scene.finalize(device=device, requires_grad=requires_grad)
+
+
+def test_articulation_view_layout_excludes_unrelated_articulations(test, device):
+    """Compare view-sized Jacobians and both mass-matrix paths with their model-wide rows."""
+    for requires_grad in (False, True):
+        with test.subTest(requires_grad=requires_grad):
+            model = _build_view_layout_model(device, requires_grad=requires_grad)
+            state = model.state()
+            state.joint_q.assign(np.linspace(-0.4, 0.5, model.joint_coord_count, dtype=np.float32))
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            view = newton.selection.ArticulationView(model, "robot_*", homogeneous=False)
+            ids = view.articulation_ids.numpy().ravel()
+
+            test.assertEqual(view.view_jacobian_shape(), (6, 18, 3))
+            test.assertEqual(view.view_mass_matrix_shape(), (6, 3, 3))
+            J_model = newton.eval_jacobian(model, state)
+            H_model = newton.eval_mass_matrix(model, state)
+            H_model_jac = newton.eval_mass_matrix(model, state, J=J_model)
+            expected_j = J_model.numpy()[ids, :18, :3]
+            expected_h = H_model.numpy()[ids, :3, :3]
+            expected_h_jac = H_model_jac.numpy()[ids, :3, :3]
+            test.assertGreater(np.max(np.abs(expected_j)), 0.0)
+            test.assertGreater(np.max(np.abs(expected_h)), 0.0)
+
+            J = view.eval_jacobian(state, view_layout=True)
+            H = view.eval_mass_matrix(state, view_layout=True)
+            np.testing.assert_array_equal(J.numpy(), expected_j)
+            np.testing.assert_allclose(H.numpy(), expected_h, rtol=1.0e-6, atol=1.0e-6)
+            np.testing.assert_allclose(
+                view.eval_mass_matrix(state, J=J, view_layout=True).numpy(), expected_h_jac, rtol=1.0e-6, atol=1.0e-6
             )
-            parent = body
-        world.add_articulation(joints, label=label)
 
-    chain("robot", 2, 0.0)
-    chain("plant", 5, 1.0)
-    for i in range(2):
-        body = world.add_body(xform=wp.transform(wp.vec3(2.0 + i, 0.0, 1.0), wp.quat_identity()), mass=0.5)
-        world.add_shape_sphere(body=body, radius=0.05)
+            # The default view layout remains model-wide, with unselected rows zero.
+            legacy_j = view.eval_jacobian(state).numpy()
+            legacy_h = view.eval_mass_matrix(state).numpy()
+            test.assertEqual(legacy_j.shape, J_model.shape)
+            test.assertEqual(legacy_h.shape, H_model.shape)
+            np.testing.assert_array_equal(legacy_j[ids, :18, :3], expected_j)
+            np.testing.assert_allclose(legacy_h[ids, :3, :3], expected_h, rtol=1.0e-6, atol=1.0e-6)
+            others = np.setdiff1d(np.arange(model.articulation_count), ids)
+            np.testing.assert_array_equal(legacy_j[others], 0.0)
+            np.testing.assert_array_equal(legacy_h[others], 0.0)
 
-    builder = newton.ModelBuilder()
-    builder.replicate(world, 3)
-    model = builder.finalize(device=device)
-    model.joint_armature.assign(np.linspace(0.1, 0.4, model.joint_dof_count, dtype=np.float32))
+            J_buf = wp.full(view.view_jacobian_shape(), 7.0, dtype=float, device=device)
+            H_buf = wp.full(view.view_mass_matrix_shape(), 7.0, dtype=float, device=device)
+            joint_s = wp.empty(model.joint_dof_count, dtype=wp.spatial_vector, device=device)
+            body_i = wp.empty(model.body_count, dtype=wp.spatial_matrix, device=device)
+            test.assertIs(view.eval_jacobian(state, J_buf, joint_S_s=joint_s, view_layout=True), J_buf)
+            test.assertIs(
+                view.eval_mass_matrix(state, H_buf, body_I_s=body_i, joint_S_s=joint_s, view_layout=True), H_buf
+            )
+            np.testing.assert_array_equal(J_buf.numpy(), expected_j)
+            np.testing.assert_allclose(H_buf.numpy(), expected_h, rtol=1.0e-6, atol=1.0e-6)
+
+            for mask, selection in (
+                (wp.array([True, False, True], dtype=bool, device=device), [True, True, False, False, True, True]),
+                (
+                    wp.array([[True, False], [False, True], [False, False]], dtype=bool, device=device),
+                    [True, False, False, True, False, False],
+                ),
+            ):
+                selected = np.asarray(selection)
+                expected_masked_j = expected_j.copy()
+                expected_masked_h = expected_h.copy()
+                expected_masked_h_jac = expected_h_jac.copy()
+                expected_masked_j[~selected] = 0.0
+                expected_masked_h[~selected] = 0.0
+                expected_masked_h_jac[~selected] = 0.0
+                test.assertIs(view.eval_jacobian(state, J_buf, mask=mask, view_layout=True), J_buf)
+                np.testing.assert_array_equal(J_buf.numpy(), expected_masked_j)
+                test.assertIs(view.eval_mass_matrix(state, H_buf, mask=mask, view_layout=True), H_buf)
+                np.testing.assert_allclose(H_buf.numpy(), expected_masked_h, rtol=1.0e-6, atol=1.0e-6)
+                test.assertIs(view.eval_mass_matrix(state, H_buf, J=J, mask=mask, view_layout=True), H_buf)
+                np.testing.assert_allclose(H_buf.numpy(), expected_masked_h_jac, rtol=1.0e-6, atol=1.0e-6)
+
+            # Matrix channels cover whole articulations, even when view accessors filter joints and links.
+            filtered = newton.selection.ArticulationView(
+                model, "robot_*", homogeneous=False, include_joints=[0], include_links=[0]
+            )
+            np.testing.assert_array_equal(filtered.eval_jacobian(state, view_layout=True).numpy(), expected_j)
+            np.testing.assert_allclose(
+                filtered.eval_mass_matrix(state, view_layout=True).numpy(), expected_h, rtol=1.0e-6, atol=1.0e-6
+            )
+
+            sparse = newton.selection.ArticulationView(model, [int(ids[0]), int(ids[-2])], homogeneous=False)
+            test.assertTrue(sparse.is_sparse)
+            test.assertEqual(sparse.view_jacobian_shape(), (2, 12, 2))
+            sparse_j = sparse.eval_jacobian(state, mask=[False, True], view_layout=True).numpy()
+            sparse_h = sparse.eval_mass_matrix(state, mask=[False, True], view_layout=True).numpy()
+            np.testing.assert_array_equal(sparse_j[0], 0.0)
+            np.testing.assert_array_equal(sparse_h[0], 0.0)
+            np.testing.assert_array_equal(sparse_j[1], expected_j[-2, :12, :2])
+            np.testing.assert_allclose(sparse_h[1], expected_h[-2, :2, :2], rtol=1.0e-6, atol=1.0e-6)
+
+            with test.assertWarns(DeprecationWarning):
+                H_rigid = newton.eval_mass_matrix(model, state, include_armature=False).numpy()
+            with test.assertWarns(DeprecationWarning):
+                view_rigid = view.eval_mass_matrix(state, include_armature=False, view_layout=True).numpy()
+            np.testing.assert_allclose(view_rigid, H_rigid[ids, :3, :3], rtol=1.0e-6, atol=1.0e-6)
+
+            # The model-level index API uses caller order, but its mask remains model-indexed.
+            reversed_ids = wp.array(ids[::-1].copy(), dtype=int, device=device)
+            raw_j = wp.empty(view.view_jacobian_shape(), dtype=float, device=device)
+            raw_h = wp.empty(view.view_mass_matrix_shape(), dtype=float, device=device)
+            model_mask = np.ones(model.articulation_count, dtype=bool)
+            model_mask[ids[-1]] = False
+            model_mask = wp.array(model_mask, dtype=bool, device=device)
+            test.assertIs(newton.eval_jacobian(model, state, raw_j, mask=model_mask, indices=reversed_ids), raw_j)
+            test.assertIs(
+                newton.eval_mass_matrix(model, state, raw_h, J=raw_j, mask=model_mask, indices=reversed_ids),
+                raw_h,
+            )
+            reversed_j = expected_j[::-1].copy()
+            reversed_h = expected_h_jac[::-1].copy()
+            reversed_j[0] = 0.0
+            reversed_h[0] = 0.0
+            np.testing.assert_array_equal(raw_j.numpy(), reversed_j)
+            np.testing.assert_allclose(raw_h.numpy(), reversed_h, rtol=1.0e-6, atol=1.0e-6)
+
+            with test.assertRaisesRegex(ValueError, "view-layout J"):
+                view.eval_jacobian(state, wp.empty((6, 24, 3), dtype=float, device=device), view_layout=True)
+            with test.assertRaisesRegex(ValueError, "view-layout H"):
+                view.eval_mass_matrix(state, wp.empty((6, 4, 4), dtype=float, device=device), view_layout=True)
+            with test.assertRaisesRegex(ValueError, "view-layout J"):
+                view.eval_mass_matrix(state, J=J_model, view_layout=True)
+            with test.assertRaisesRegex(ValueError, "indices requires a 3D J"):
+                newton.eval_jacobian(model, state, indices=reversed_ids)
+            with test.assertRaisesRegex(ValueError, "indices requires a 3D square H"):
+                newton.eval_mass_matrix(model, state, indices=reversed_ids, J=raw_j)
+            newton.eval_mass_matrix(model, state, H=raw_h, indices=reversed_ids, mask=model_mask)
+            np.testing.assert_allclose(raw_h.numpy(), reversed_h, rtol=1.0e-6, atol=1.0e-6)
+            for invalid_indices in (view.articulation_ids, wp.array(ids, dtype=wp.int64, device=device)):
+                with test.assertRaisesRegex(ValueError, "indices must be a one-dimensional int32 array"):
+                    newton.eval_jacobian(model, state, raw_j, indices=invalid_indices)
+                with test.assertRaisesRegex(ValueError, "indices must be a one-dimensional int32 array"):
+                    newton.eval_mass_matrix(model, state, raw_h, J=raw_j, indices=invalid_indices)
+
+
+def test_indexed_matrix_buffers_are_bounded(test, device):
+    """A changed device selection cannot make an undersized row access out of bounds."""
+    model = _build_view_layout_model(device)
     state = model.state()
-    rng = np.random.default_rng(0)
-    state.joint_q.assign(state.joint_q.numpy() + rng.uniform(-0.5, 0.5, model.joint_coord_count).astype(np.float32))
     newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    indices = wp.array([0], dtype=int, device=device)
+    J = wp.empty((1, 12, 2), dtype=float, device=device)
+    H = wp.empty((1, 2, 2), dtype=float, device=device)
 
-    view = newton.selection.ArticulationView(model, pattern="robot")
-    test.assertEqual(view.view_jacobian_shape(), (3, 12, 2))
-    test.assertGreater(model.articulation_count, view.count)
-    test.assertGreater(model.max_dofs_per_articulation, 2)
+    newton.eval_jacobian(model, state, J, indices=indices)
+    test.assertGreater(np.max(np.abs(J.numpy())), 0.0)
+    newton.eval_mass_matrix(model, state, H=H, indices=indices)
+    test.assertGreater(np.max(np.abs(H.numpy())), 0.0)
 
-    J_model = view.eval_jacobian(state).numpy()
-    H_model = view.eval_mass_matrix(state).numpy()
-    J_view = view.eval_jacobian(state, view_layout=True)
-    H_jacobian = view.eval_mass_matrix(state, J=J_view, view_layout=True)
-    H_view = view.eval_mass_matrix(state, view_layout=True)
-    test.assertEqual(tuple(J_view.shape), (3, 12, 2))
-    test.assertEqual(tuple(H_view.shape), (3, 2, 2))
+    indices.assign(np.array([1], dtype=np.int32))
+    newton.eval_jacobian(model, state, J, indices=indices)
+    np.testing.assert_array_equal(J.numpy(), 0.0)
+    newton.eval_mass_matrix(model, state, H=H, indices=indices)
+    np.testing.assert_array_equal(H.numpy(), 0.0)
+    large_j = wp.empty((1, 48, 8), dtype=float, device=device)
+    newton.eval_jacobian(model, state, large_j, indices=indices)
+    newton.eval_mass_matrix(model, state, H=H, J=large_j, indices=indices)
+    np.testing.assert_array_equal(H.numpy(), 0.0)
 
-    ids = view.articulation_ids.numpy().reshape(-1)
-    np.testing.assert_array_equal(J_view.numpy(), J_model[ids, :12, :2])
-    np.testing.assert_allclose(H_jacobian.numpy(), H_model[ids, :2, :2], rtol=1.0e-6, atol=1.0e-7)
-    np.testing.assert_allclose(H_view.numpy(), H_model[ids, :2, :2], rtol=1.0e-6, atol=1.0e-7)
-    with test.assertWarns(DeprecationWarning):
-        H_rigid = view.eval_mass_matrix(state, view_layout=True, include_armature=False).numpy()
-    dof_starts = model.joint_qd_start.numpy()[model.articulation_start.numpy()[ids]]
-    armature = model.joint_armature.numpy()
-    for row, start in enumerate(dof_starts):
-        np.testing.assert_allclose(
-            np.diag(H_view.numpy()[row] - H_rigid[row]), armature[start : start + 2], rtol=1.0e-6
-        )
-    test.assertNotEqual(np.abs(J_view.numpy()).max(), 0.0)
 
-    # caller-provided buffers are reused; mismatched shapes are rejected
-    J_buf = wp.zeros(view.view_jacobian_shape(), dtype=float, device=device)
-    test.assertIs(view.eval_jacobian(state, J_buf, view_layout=True), J_buf)
-    with test.assertRaises(ValueError):
-        view.eval_jacobian(state, wp.zeros((3, 24, 6), dtype=float, device=device), view_layout=True)
-    with test.assertRaises(ValueError):
-        newton.eval_jacobian(model, state, articulation_ids=view.articulation_ids.reshape((-1,)))
+def test_view_mass_matrix_internally_computed_jacobian_gradient(test, device):
+    """Differentiate a compact mass matrix through its internally computed Jacobian."""
+    builder = newton.ModelBuilder()
+    base = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+    builder.body_com[child] = wp.vec3(0.5, 0.0, 0.0)
+    joint0 = builder.add_joint_revolute(parent=-1, child=base, axis=newton.Axis.Z)
+    joint1 = builder.add_joint_revolute(
+        parent=base, child=child, axis=newton.Axis.Z, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity())
+    )
+    builder.add_articulation([joint0, joint1], label="arm")
+    model = builder.finalize(device=device, requires_grad=True)
+    state = model.state()
+    state.joint_q.assign(np.array([0.0, 0.8], dtype=np.float32))
+    view = newton.selection.ArticulationView(model, "arm")
+    H = wp.zeros(view.view_mass_matrix_shape(), dtype=float, device=device, requires_grad=True)
+    seed = np.zeros(H.shape, dtype=np.float32)
+    seed[0, 0, 0] = 1.0
 
-    # a view-local mask still selects articulations
+    with wp.Tape() as tape:
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+        view.eval_mass_matrix(state, H=H, view_layout=True)
+    tape.backward(grads={H: wp.array(seed, dtype=float, device=device)})
+    np.testing.assert_allclose(state.joint_q.grad.numpy()[1], -np.sin(0.8), atol=1.0e-5, rtol=1.0e-5)
+
+
+def test_articulation_view_layout_gradients(test, device):
+    """Preserve Jacobian and mass-matrix adjoints when rows use the view layout."""
+    model = _build_view_layout_model(device, requires_grad=True)
+    state = model.state()
+    state.joint_q.assign(np.linspace(-0.4, 0.5, model.joint_coord_count, dtype=np.float32))
+    newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+    view = newton.selection.ArticulationView(model, "robot_*", homogeneous=False)
+    ids = view.articulation_ids.numpy().ravel()
     mask = wp.array([True, False, True], dtype=bool, device=device)
-    J_masked = view.eval_jacobian(state, mask=mask, view_layout=True).numpy()
-    np.testing.assert_array_equal(J_masked[[0, 2]], J_model[ids[[0, 2]], :12, :2])
-    test.assertEqual(np.abs(J_masked[1]).max(), 0.0)
-    H_masked = view.eval_mass_matrix(state, mask=mask, view_layout=True).numpy()
-    np.testing.assert_allclose(H_masked[[0, 2]], H_model[ids[[0, 2]], :2, :2], rtol=1.0e-6, atol=1.0e-7)
-    test.assertEqual(np.abs(H_masked[1]).max(), 0.0)
+    full_shape = (model.articulation_count, 6 * model.max_joints_per_articulation, model.max_dofs_per_articulation)
+
+    def jacobian_adjoint(compact):
+        shape = view.view_jacobian_shape() if compact else full_shape
+        output = wp.zeros(shape, dtype=float, device=device, requires_grad=True)
+        joint_s = wp.zeros(model.joint_dof_count, dtype=wp.spatial_vector, device=device, requires_grad=True)
+        with wp.Tape() as tape:
+            view.eval_jacobian(state, J=output, joint_S_s=joint_s, mask=mask, view_layout=compact)
+        tape.backward(grads={output: wp.ones_like(output)})
+        result = state.body_q.grad.numpy().copy()
+        tape.zero()
+        return result
+
+    full_grad = jacobian_adjoint(False)
+    view_grad = jacobian_adjoint(True)
+    test.assertGreater(np.max(np.abs(full_grad)), 0.0)
+    np.testing.assert_allclose(view_grad, full_grad, rtol=1.0e-6, atol=1.0e-6)
+
+    full_j = newton.eval_jacobian(model, state).numpy()
+
+    def mass_adjoint(compact):
+        data = full_j[ids, :18, :3].copy() if compact else full_j
+        J = wp.array(data, dtype=float, device=device, requires_grad=True)
+        shape = (
+            view.view_mass_matrix_shape()
+            if compact
+            else (
+                model.articulation_count,
+                model.max_dofs_per_articulation,
+                model.max_dofs_per_articulation,
+            )
+        )
+        H = wp.zeros(shape, dtype=float, device=device, requires_grad=True)
+        with wp.Tape() as tape:
+            view.eval_mass_matrix(state, H=H, J=J, mask=mask, view_layout=compact)
+        tape.backward(grads={H: wp.ones_like(H)})
+        result = J.grad.numpy().copy()
+        tape.zero()
+        return result
+
+    full_grad = mass_adjoint(False)[ids, :18, :3]
+    view_grad = mass_adjoint(True)
+    test.assertGreater(np.max(np.abs(full_grad)), 0.0)
+    np.testing.assert_allclose(view_grad, full_grad, rtol=1.0e-6, atol=1.0e-6)
 
 
 def test_floating_base_jacobian(test, device):
@@ -1257,6 +1446,24 @@ add_function_test(
     TestJacobianMassMatrix,
     "test_articulation_view_layout_excludes_unrelated_articulations",
     test_articulation_view_layout_excludes_unrelated_articulations,
+    devices=devices,
+)
+add_function_test(
+    TestJacobianMassMatrix,
+    "test_indexed_matrix_buffers_are_bounded",
+    test_indexed_matrix_buffers_are_bounded,
+    devices=devices,
+)
+add_function_test(
+    TestJacobianMassMatrix,
+    "test_view_mass_matrix_internally_computed_jacobian_gradient",
+    test_view_mass_matrix_internally_computed_jacobian_gradient,
+    devices=devices,
+)
+add_function_test(
+    TestJacobianMassMatrix,
+    "test_articulation_view_layout_gradients",
+    test_articulation_view_layout_gradients,
     devices=devices,
 )
 add_function_test(TestJacobianMassMatrix, "test_floating_base_jacobian", test_floating_base_jacobian, devices=devices)
