@@ -563,6 +563,7 @@ class TestImportMjcfBasic(unittest.TestCase):
             "multiccd",
             "energy",
             "invdiscrete",
+            "speculative",
         )
         for value in ("enable", "disable"):
             with self.subTest(value=value):
