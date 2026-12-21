@@ -76,7 +76,16 @@ def _rasterize_mesh_kernel(
     row, col = wp.tid()
     origin = wp.vec3(x_min + wp.float32(col) * dx, y_min + wp.float32(row) * dy, z_start)
     query = wp.mesh_query_ray(mesh_id, origin, wp.vec3(0.0, 0.0, -1.0), max_dist)
-    heights[row, col] = wp.where(query.result, z_start - query.t, z_floor)
+    if query.result:
+        # Recover elevation from the hit triangle, not the difference of two
+        # nearly equal ray distances. The difference form preserves a horizontal
+        # face exactly, including at nonzero elevations.
+        a = wp.mesh_get_point(mesh_id, 3 * query.face)
+        b = wp.mesh_get_point(mesh_id, 3 * query.face + 1)
+        c = wp.mesh_get_point(mesh_id, 3 * query.face + 2)
+        heights[row, col] = a[2] + query.v * (b[2] - a[2]) + (1.0 - query.u - query.v) * (c[2] - a[2])
+    else:
+        heights[row, col] = z_floor
 
 
 def rasterize_mesh_to_heightfield(
