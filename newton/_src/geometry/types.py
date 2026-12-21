@@ -2530,10 +2530,33 @@ class Heightfield:
         self.has_inertia = False
         self._cached_hash = None
 
+        # Optional visual material sampled onto the heightfield's generated mesh.
+        # These do not affect collision geometry or its content hash.
+        self.visual_texture = None
+        self.visual_texture_hash = None
+        self.visual_texture_transform = None
+        self.visual_uvs = None
+
         # Heightfields are always static
         self.inertia = wp.mat33()
         self.mass = 0.0
         self.com = wp.vec3()
+
+    def set_visual_material(self, source: Mesh, uvs: np.ndarray | None = None) -> None:
+        """Use a mesh's visual texture on this field's generated surface.
+
+        ``uvs`` addresses the generated heightfield mesh: its top grid in X-major
+        order followed by its bottom grid. This material is visual only and does
+        not change collision geometry or its content hash.
+        """
+        if source.texture is None:
+            raise ValueError("A heightfield visual material requires a texture")
+        if uvs is not None and np.shape(uvs) != (2 * self.nrow * self.ncol, 2):
+            raise ValueError("Heightfield UVs must cover the generated top and bottom grids")
+        self.visual_texture = source.texture
+        self.visual_texture_hash = source.texture_hash
+        self.visual_texture_transform = source.texture_transform
+        self.visual_uvs = uvs
 
     @staticmethod
     def create_from_mesh(

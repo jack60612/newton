@@ -2261,7 +2261,12 @@ class ViewerBase(ABC):
             )
             points = wp.array(mesh.vertices, dtype=wp.vec3, device=self.device)
             indices = wp.array(mesh.indices, dtype=wp.int32, device=self.device)
-            self.log_mesh(name, points, indices, hidden=hidden)
+            uvs = None
+            if geo_src.visual_uvs is not None:
+                transform = np.asarray(geo_src.visual_texture_transform, dtype=np.float32)
+                coords = np.asarray(geo_src.visual_uvs, dtype=np.float32) @ transform[:, :2].T + transform[:, 2]
+                uvs = wp.array(coords, dtype=wp.vec2, device=self.device)
+            self.log_mesh(name, points, indices, uvs=uvs, hidden=hidden, texture=geo_src.visual_texture)
             return
 
         # GEO_MESH handled by provided source geometry
