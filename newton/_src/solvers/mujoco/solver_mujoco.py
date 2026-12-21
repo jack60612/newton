@@ -9240,7 +9240,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             # shape's scale applies to hx, hy, min_z, and max_z alike.
             eps = 1e-4
             hfield_scale = shape_size[shape]
-            mj_size_z = max((hfield_src.max_z - hfield_src.min_z) * hfield_scale[2], eps)
+            height_range = (hfield_src.max_z - hfield_src.min_z) * hfield_scale[2]
+            # MuJoCo requires a positive z size even for a constant field, but
+            # clamping a nonzero range changes every sampled elevation.
+            mj_size_z = height_range if height_range > 0.0 else eps
             mj_size_base = eps
             if shape_hfield_base is not None and shape_hfield_base[shape] >= 0.0:
                 mj_size_base = float(shape_hfield_base[shape]) * hfield_scale[2]

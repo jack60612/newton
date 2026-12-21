@@ -1456,6 +1456,26 @@ class TestHeightfield(unittest.TestCase):
         expected = 0.5 * gx + 0.25 * gy
         assert_np_equal(world, expected.astype(np.float32), tol=1e-3)
 
+    def test_rasterize_flat_mesh_preserves_elevation(self):
+        """A horizontal surface must not acquire noise from ray-distance subtraction."""
+        for device in (["cpu", "cuda:0"] if wp.is_cuda_available() else ["cpu"]):
+            for z in (0.0, 1.125, -3.25):
+                with self.subTest(device=device, elevation=z), wp.ScopedDevice(device):
+                    vertices = np.array(
+                        [[-5.566, -5.359, z], [5.534, -5.359, z], [5.534, 5.641, z], [-5.566, 5.641, z]],
+                        dtype=np.float32,
+                    )
+                    mesh = wp.Mesh(
+                        points=wp.array(vertices, dtype=wp.vec3),
+                        indices=wp.array([0, 1, 2, 0, 2, 3], dtype=wp.int32),
+                    )
+                    heights, _ = newton.utils.rasterize_mesh_to_heightfield(mesh, resolution=0.1)
+                    np.testing.assert_array_equal(heights, np.full_like(heights, z))
+                    field, _ = newton.Heightfield.create_from_mesh(mesh, resolution=0.1)
+                    self.assertEqual(field.min_z, z)
+                    self.assertEqual(field.max_z, z)
+                    np.testing.assert_array_equal(field.data, np.zeros_like(field.data))
+
     def test_rasterize_mesh_rejects_small_max_cells_per_axis(self):
         """Reject a maximum grid dimension smaller than two."""
         mesh = wp.Mesh(
