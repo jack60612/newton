@@ -11,7 +11,7 @@ import numpy as np
 import warp as wp
 
 from ..core import Axis
-from ..geometry import GeoType, Mesh
+from ..geometry import GeoType, Heightfield, Mesh
 from ..geometry.deformable_visual import DeformableVisualMesh, DeformableVisuals, _DeformableVisualSkinBatches
 from ..geometry.ray_opacity import RayOpacityView
 from ..sim import Model, State
@@ -920,26 +920,34 @@ class RenderContext:
             # Visit the groups in shape order: ids number the data in the order shapes first use it.
             for group in np.argsort(first_shapes).tolist():
                 shape = sources[first_shapes[group]]
-                if not isinstance(shape, Mesh):
+                if isinstance(shape, Heightfield):
+                    texture, texture_hash = shape.visual_texture, shape.visual_texture_hash
+                    uvs, normals, transform = shape.visual_uvs, None, shape.visual_texture_transform
+                    key = ("heightfield", id(shape))
+                elif isinstance(shape, Mesh):
+                    texture, texture_hash = shape.texture, shape.texture_hash
+                    uvs, normals, transform = shape.uvs, shape.normals, shape.texture_transform
+                    key = shape
+                else:
                     continue
-                group_texture_ids[group] = texture_id(shape.texture, shape.texture_hash)
+                group_texture_ids[group] = texture_id(texture, texture_hash)
                 # A convex hull renders its collision mesh, whose vertices may be deduplicated, so
                 # the per-vertex UVs and normals of its source mesh do not match the hit faces.
-                if not is_hull[first_shapes[group]] and (shape.uvs is not None or shape.normals is not None):
-                    if shape not in mesh_hashes:
-                        mesh_hashes[shape] = len(self._mesh_data_source)
+                if not is_hull[first_shapes[group]] and (uvs is not None or normals is not None):
+                    if key not in mesh_hashes:
+                        mesh_hashes[key] = len(self._mesh_data_source)
 
                         data = MeshData()
-                        if shape.uvs is not None:
-                            # Apply the mesh's authored tiling, offset, and rotation, as the viewers do.
-                            transform = np.asarray(shape.texture_transform, dtype=np.float32)
-                            uvs = np.asarray(shape.uvs, dtype=np.float32) @ transform[:, :2].T + transform[:, 2]
-                            data.uvs = wp.array(uvs, dtype=wp.vec2f, device=self.device)
-                        if shape.normals is not None:
-                            data.normals = wp.array(shape.normals, dtype=wp.vec3f, device=self.device)
+                        if uvs is not None:
+                            # Apply the material's authored tiling, offset, and rotation.
+                            matrix = np.asarray(transform, dtype=np.float32)
+                            transformed = np.asarray(uvs, dtype=np.float32) @ matrix[:, :2].T + matrix[:, 2]
+                            data.uvs = wp.array(transformed, dtype=wp.vec2f, device=self.device)
+                        if normals is not None:
+                            data.normals = wp.array(normals, dtype=wp.vec3f, device=self.device)
                         self._mesh_data_source.append(data)
 
-                    group_mesh_data_ids[group] = mesh_hashes[shape]
+                    group_mesh_data_ids[group] = mesh_hashes[key]
             return group_texture_ids[groups], group_mesh_data_ids[groups]
 
         shape_types = model.shape_type.numpy() if model.shape_type is not None else np.empty(0, dtype=np.int32)

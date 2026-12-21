@@ -651,23 +651,24 @@ def create_mesh_heightfield(
 
     indices = np.empty((4 * n_quad + 2 * n_side, 3), dtype=np.int32)
 
-    # Top surface faces (counter-clockwise), two triangles per cell.
+    # Match the p00-to-p11 split used by Newton and MuJoCo heightfield collisions.
+    # On non-planar cells the other diagonal is a different physical surface.
     top_faces = indices[: 2 * n_quad].reshape(n_quad, 2, 3)
     top_faces[:, 0, 0] = v0
     top_faces[:, 0, 1] = v2
-    top_faces[:, 0, 2] = v1
-    top_faces[:, 1, 0] = v1
-    top_faces[:, 1, 1] = v2
-    top_faces[:, 1, 2] = v3
+    top_faces[:, 0, 2] = v3
+    top_faces[:, 1, 0] = v0
+    top_faces[:, 1, 1] = v3
+    top_faces[:, 1, 2] = v1
 
     # Bottom surface faces (clockwise), offset onto the bottom vertex block.
     bottom_faces = indices[2 * n_quad : 4 * n_quad].reshape(n_quad, 2, 3)
     bottom_faces[:, 0, 0] = v0
-    bottom_faces[:, 0, 1] = v1
+    bottom_faces[:, 0, 1] = v3
     bottom_faces[:, 0, 2] = v2
-    bottom_faces[:, 1, 0] = v1
-    bottom_faces[:, 1, 1] = v3
-    bottom_faces[:, 1, 2] = v2
+    bottom_faces[:, 1, 0] = v0
+    bottom_faces[:, 1, 1] = v1
+    bottom_faces[:, 1, 2] = v3
     bottom_faces += num_top_vertices
 
     # Side walls, one strip per boundary edge, written in place after the surfaces.
