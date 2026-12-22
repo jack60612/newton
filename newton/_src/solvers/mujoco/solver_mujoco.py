@@ -52,6 +52,7 @@ from .collision_masks import (
     MUJOCO_COLLISION_MASK_DOMAIN_UNSET,
     MUJOCO_COLLISION_MASK_UNSET,
     NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT,
+    CollisionGraphCompileResult,
     compile_newton_collision_graph,
     compile_newton_collision_groups,
     mujoco_mask_to_signed,
@@ -9277,10 +9278,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         static_body_filters = self._find_static_collision_filter_pairs(model, colliding_shapes)
         filtered_static_shapes = {shape for shape, _ in static_body_filters}
 
-        # Reuse the original masks only when all shapes came from the same
-        # add_mjcf() call and the masks already enforce every Newton filter.
-        # Otherwise generate new masks from Newton's final allowed shape pairs.
-        use_preserved_collision_masks = (
+        # The original mask bits describe one shared collision namespace only
+        # when all colliding shapes belong to the same authored domain.
+        has_authored_collision_masks = (
             not heterogeneous_geoms
             and shape_mjc_contype is not None
             and shape_mjc_conaffinity is not None
@@ -9289,6 +9289,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             and np.all(shape_mjc_conaffinity[colliding_shapes] != MUJOCO_COLLISION_MASK_UNSET)
             and np.all(shape_mjc_collision_mask_domain[colliding_shapes] != MUJOCO_COLLISION_MASK_DOMAIN_UNSET)
             and np.unique(shape_mjc_collision_mask_domain[colliding_shapes]).shape[0] <= 1
+        )
+        use_preserved_collision_masks = (
+            has_authored_collision_masks
             and self._masks_cover_collision_filters(
                 model,
                 colliding_shapes,
@@ -9303,16 +9306,41 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         compiled_collision_affinity = None
         native_contacts = self._use_mujoco_contacts and not disable_contacts
         collision_layout = shape_layout.select(collision_slots) if shape_layout is not None else None
+        # With one positive group, the authored masks are the base collision
+        # graph. Encode additional sparse filters on top rather than replacing
+        # the graph (which can discard cross-import mask exclusions).
+        authored_base_masks = None
+        if (
+            native_contacts
+            and has_authored_collision_masks
+            and not use_preserved_collision_masks
+            and not len(selected_particles)
+            and len(colliding_shapes)
+        ):
+            first_group = shape_collision_group[colliding_shapes[0]]
+            if first_group > 0 and np.all(shape_collision_group[colliding_shapes] == first_group):
+                contype = shape_mjc_contype[colliding_shapes]
+                affinity = shape_mjc_conaffinity[colliding_shapes]
+                if collision_layout is None or (
+                    np.all(shape_mjc_contype[collision_layout.world_shapes] == contype)
+                    and np.all(shape_mjc_conaffinity[collision_layout.world_shapes] == affinity)
+                ):
+                    contype = contype.astype(np.uint32)
+                    affinity = affinity.astype(np.uint32)
+                    authored_base_masks = CollisionGraphCompileResult(
+                        contype, affinity, int(np.bitwise_or.reduce(contype | affinity)).bit_count(), False, None, True
+                    )
+
         # Even identical geom layouts share masks and excludes between worlds.
-        # Check their effective shape graphs before using a template or authored masks.
+        # Check their effective shape graphs before using a template.
         layout_masks = (
             compile_layout_collision_masks(model, collision_layout)
-            if native_contacts and collision_layout is not None
+            if native_contacts and collision_layout is not None and authored_base_masks is None
             else None
         )
         restored_collision_pairs: list[tuple[int, int]] = []
         geom_exclude_shape_pairs: list[tuple[int, int]] = []
-        use_pair_filters = False
+        use_pair_filters = authored_base_masks is not None
         colored_masks = None
         if heterogeneous_geoms:
             if native_contacts:
@@ -9320,7 +9348,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             else:
                 compiled_collision_type = np.ones(model.shape_count, dtype=np.uint32)
                 compiled_collision_affinity = np.ones(model.shape_count, dtype=np.uint32)
-        elif not use_preserved_collision_masks:
+        elif not use_preserved_collision_masks and not use_pair_filters:
             compiled_masks = (
                 layout_masks
                 if layout_masks is not None
@@ -9353,6 +9381,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     collision_layout,
                     use_geom_excludes=not self.use_mujoco_cpu and target_filename is None,
                     reserve_flex_bit=len(selected_particles) > 0,
+                    authored_masks=authored_base_masks,
                 )
             )
             filtered_static_shapes = {shape for shape, _ in static_body_filters}

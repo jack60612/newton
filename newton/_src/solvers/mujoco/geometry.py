@@ -192,6 +192,7 @@ def compile_layout_collision_exceptions(
     *,
     use_geom_excludes: bool = False,
     reserve_flex_bit: bool = False,
+    authored_masks: CollisionGraphCompileResult | None = None,
 ) -> tuple[
     CollisionGraphCompileResult,
     list[tuple[int, int]],
@@ -205,10 +206,11 @@ def compile_layout_collision_exceptions(
     shape and body indices, restored pairs use representative shape indices,
     and sparse geom-level exclusions (when ``use_geom_excludes=True``) use
     representative shape indices. Corresponding worlds must have the same
-    effective graph.
+    effective graph. When given a shared authored mask domain, retain its masks
+    and encode only the additional shape filters.
     """
     slot_groups, excluded = _layout_collision_excluded_pairs(model, layout)
-    masks = compile_newton_collision_groups(slot_groups)
+    masks = authored_masks if authored_masks is not None else compile_newton_collision_groups(slot_groups)
     group_fallback = masks is None or (
         reserve_flex_bit
         and np.bitwise_or.reduce(masks.collision_type, initial=np.uint32(0)) == np.uint32(0xFFFFFFFF)

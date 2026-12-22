@@ -11217,6 +11217,57 @@ class TestMuJoCoOptions(unittest.TestCase):
             "mjDSBL_MULTICCD should not be set when enable_multiccd=True",
         )
 
+    def test_shared_authored_masks_with_partial_shape_filter(self):
+        """Retain cross-builder mask restrictions when compiling a partial native filter."""
+
+        def source():
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            SolverMuJoCo.register_custom_attributes(builder)
+            return builder
+
+        def shape(builder, body, contype, affinity, label, priority=0):
+            return builder.add_shape_sphere(
+                body,
+                radius=0.1,
+                label=label,
+                custom_attributes={
+                    "mujoco:contype": contype,
+                    "mujoco:conaffinity": affinity,
+                    "mujoco:collision_mask_domain": 0,
+                    "mujoco:geom_priority": priority,
+                },
+            )
+
+        first, second, combined = source(), source(), source()
+        b0 = first.add_body()
+        shape(first, b0, 1, 3, "ordinary")
+        shape(first, b0, 32, 0, "allowed", priority=1)
+        shape(first, b0, 32, 0, "filtered", priority=1)
+        b1 = second.add_body(xform=wp.transform((0.0, 0.0, 0.15), wp.quat_identity()))
+        shape(second, b1, 4, 32, "fruit")
+
+        combined.add_builder(first)
+        combined.add_builder(second)
+        domains = combined.custom_attributes["mujoco:collision_mask_domain"].values
+        domains.update(dict.fromkeys(domains, 0))
+        combined.shape_collision_filter_pairs.append((2, 3))
+        model = combined.finalize(device="cpu")
+
+        for use_mujoco_cpu in (False, True):
+            with self.subTest(use_mujoco_cpu=use_mujoco_cpu):
+                solver = SolverMuJoCo(model, use_mujoco_cpu=use_mujoco_cpu)
+                if not use_mujoco_cpu:
+                    self.assertEqual(solver.mj_model.npair, 0)
+                solver.step(model.state(), model.state(), model.control(), None, 0.002)
+                if use_mujoco_cpu:
+                    self.assertEqual(solver.mj_data.ncon, 1)
+                    contact_geoms = solver.mj_data.contact.geom[0]
+                else:
+                    self.assertEqual(int(solver.mjw_data.nacon.numpy()[0]), 1)
+                    contact_geoms = solver.mjw_data.contact.geom.numpy()[0]
+                geom_to_shape = solver.mjc_geom_to_newton_shape.numpy()[0]
+                self.assertEqual({model.shape_label[geom_to_shape[geom]] for geom in contact_geoms}, {"allowed", "fruit"})
+
     def test_partial_body_shape_filter_pairs_use_geom_excludes_on_gpu(self):
         """Partial-body shape filter pairs emit zero restored <pair>s on GPU and match CPU contacts."""
         builder = newton.ModelBuilder()
