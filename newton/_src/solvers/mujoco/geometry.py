@@ -12,9 +12,13 @@ from ...sim import Model
 from .collision_masks import (
     NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT,
     CollisionGraphCompileResult,
+    _group_pair_allowed,
     compile_newton_collision_graph,
+    compile_newton_collision_groups,
 )
 from .condim import resolve_shape_condim
+
+_PAIR_CHUNK_SIZE = 16384
 
 
 @dataclass(frozen=True)
@@ -134,43 +138,154 @@ def build_shape_layout(
     return ShapeLayout(representatives, mapping, local_bodies[representatives], slot_colliders)
 
 
-def compile_layout_collision_masks(model: Model, layout: ShapeLayout) -> CollisionGraphCompileResult:
-    """Map shared collision groups and cross-body exclusions into geom slots."""
+def _layout_collision_excluded_pairs(model: Model, layout: ShapeLayout) -> tuple[np.ndarray, np.ndarray]:
+    """Collect unique template exclusions without unpacking all replicated filters."""
     count = len(layout.representative_shapes)
     groups = model.shape_collision_group.numpy()
     slot_groups = groups[layout.representative_shapes]
     present = layout.world_shapes >= 0
     if np.any(groups[layout.world_shapes[present]] != np.broadcast_to(slot_groups, present.shape)[present]):
         raise ValueError("Native MuJoCo collision groups must match across corresponding geom slots.")
-
     shape_to_slot = np.full(model.shape_count, -1, dtype=np.int32)
     shape_to_slot[layout.world_shapes[present]] = np.broadcast_to(np.arange(count), present.shape)[present]
-    pairs = model.shape_collision_filter_pairs_array()
-    worlds = model.shape_world.numpy()[pairs]
-    pairs = pairs[(worlds[:, 0] == worlds[:, 1]) | np.any(worlds < 0, axis=1)]
-    excluded = shape_to_slot[pairs]
-    excluded = excluded[np.all(excluded >= 0, axis=1)]
-    # MuJoCo already suppresses same-body contacts, regardless of hull count.
-    excluded = excluded[layout.body_indices[excluded[:, 0]] != layout.body_indices[excluded[:, 1]]]
-    excluded = np.unique(np.sort(excluded, axis=1), axis=0)
-    if len(excluded):
-        for world, shapes in enumerate(layout.world_shapes):
-            pairs = shapes[excluded]
+    worlds = model.shape_world.numpy()
+    excluded_set: set[tuple[int, int]] = set()
+    for pairs in model._shape_collision_filter_pairs.iter_chunks(_PAIR_CHUNK_SIZE):
+        pair_worlds = worlds[pairs]
+        pairs = pairs[(pair_worlds[:, 0] == pair_worlds[:, 1]) | np.any(pair_worlds < 0, axis=1)]
+        slots = shape_to_slot[pairs]
+        slots = slots[np.all(slots >= 0, axis=1)]
+        slots = slots[layout.body_indices[slots[:, 0]] != layout.body_indices[slots[:, 1]]]
+        excluded_set.update(map(tuple, np.sort(slots, axis=1).tolist()))
+    excluded = np.asarray(sorted(excluded_set), dtype=np.int32).reshape(-1, 2)
+    for world, shapes in enumerate(layout.world_shapes):
+        for start in range(0, len(excluded), _PAIR_CHUNK_SIZE):
+            pairs = shapes[excluded[start : start + _PAIR_CHUNK_SIZE]]
             pairs = pairs[np.all(pairs >= 0, axis=1)]
-            if not np.all(model.shape_collision_filter_mask(pairs)):
+            if len(pairs) and not np.all(model.shape_collision_filter_mask(pairs)):
                 raise ValueError(
                     f"SolverMuJoCo collision filters differ in world {world}; "
                     "native MuJoCo requires shared exclusions for corresponding geom slots."
                 )
+    return slot_groups, excluded
+
+
+def compile_layout_collision_masks(model: Model, layout: ShapeLayout) -> CollisionGraphCompileResult:
+    """Map shared collision groups and cross-body exclusions into geom slots."""
+    slot_groups, excluded = _layout_collision_excluded_pairs(model, layout)
+    if not len(excluded):
+        groups_only = compile_newton_collision_groups(slot_groups)
+        if groups_only is not None:
+            return groups_only
     result = compile_newton_collision_graph(
         slot_groups,
         excluded_pairs=excluded,
-        max_shape_count=NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT if len(excluded) else None,
+        max_shape_count=NEWTON_COLLISION_MASK_MAX_SHAPE_COUNT,
         max_excluded_pair_count=None,
     )
-    if not result.exact:
-        raise ValueError(
-            "The heterogeneous geom collision graph exceeds the MuJoCo mask compiler's capacity. "
-            "Simplify the collision filters or use use_mujoco_contacts=False."
-        )
     return result
+
+
+def compile_layout_collision_exceptions(
+    model: Model,
+    layout: ShapeLayout,
+    *,
+    use_geom_excludes: bool = False,
+    reserve_flex_bit: bool = False,
+) -> tuple[
+    CollisionGraphCompileResult,
+    list[tuple[int, int]],
+    list[tuple[int, int]],
+    list[tuple[int, int]],
+    list[tuple[int, int]],
+]:
+    """Represent sparse shape filters with body excludes and restored or excluded geom pairs.
+
+    Body pairs use template body indices, static exclusions use representative
+    shape and body indices, restored pairs use representative shape indices,
+    and sparse geom-level exclusions (when ``use_geom_excludes=True``) use
+    representative shape indices. Corresponding worlds must have the same
+    effective graph.
+    """
+    slot_groups, excluded = _layout_collision_excluded_pairs(model, layout)
+    masks = compile_newton_collision_groups(slot_groups)
+    group_fallback = masks is None or (
+        reserve_flex_bit
+        and np.bitwise_or.reduce(masks.collision_type, initial=np.uint32(0)) == np.uint32(0xFFFFFFFF)
+    )
+    if group_fallback:
+        contype = (slot_groups != 0).astype(np.uint32)
+        affinity = contype.copy()
+        masks = CollisionGraphCompileResult(contype, affinity, 1, False, None, True)
+    else:
+        contype, affinity = masks.collision_type, masks.collision_affinity
+
+    # World-owned shapes need distinct fixed MuJoCo bodies for selective excludes.
+    owners = layout.body_indices.astype(np.int64, copy=True)
+    owners[owners < 0] = -1 - np.flatnonzero(owners < 0)
+    by_owner: dict[int, list[int]] = {}
+    by_group: dict[int, set[int]] = {}
+    for slot, (owner, group) in enumerate(zip(owners, slot_groups, strict=True)):
+        if group == 0:
+            continue
+        by_owner.setdefault(int(owner), []).append(slot)
+        by_group.setdefault(int(group), set()).add(int(owner))
+    excluded_set = {tuple(map(int, pair)) for pair in excluded}
+    owner_pairs: set[tuple[int, int]] = set()
+    for a, b in excluded_set:
+        owner_a, owner_b = int(owners[a]), int(owners[b])
+        if owner_a == owner_b or (owner_a < 0 and owner_b < 0):
+            continue
+        if (int(contype[a]) & int(affinity[b])) or (int(contype[b]) & int(affinity[a])):
+            owner_pairs.add(tuple(sorted((owner_a, owner_b))))
+    if group_fallback:
+        group_keys = sorted(by_group)
+        for i, group_a in enumerate(group_keys):
+            for group_b in group_keys[i:]:
+                if not _group_pair_allowed(group_a, group_b):
+                    for owner_a in by_group[group_a]:
+                        for owner_b in by_group[group_b]:
+                            if owner_a != owner_b and not (owner_a < 0 and owner_b < 0):
+                                owner_pairs.add(tuple(sorted((owner_a, owner_b))))
+
+    body_filters: list[tuple[int, int]] = []
+    static_filters: list[tuple[int, int]] = []
+    restored: list[tuple[int, int]] = []
+    geom_excludes: list[tuple[int, int]] = []
+    for owner_a, owner_b in sorted(owner_pairs):
+        if use_geom_excludes:
+            pair_excluded: list[tuple[int, int]] = []
+            has_unexcluded = False
+            for a in by_owner[owner_a]:
+                for b in by_owner[owner_b]:
+                    if not ((int(contype[a]) & int(affinity[b])) or (int(contype[b]) & int(affinity[a]))):
+                        continue
+                    if tuple(sorted((a, b))) in excluded_set or not _group_pair_allowed(
+                        int(slot_groups[a]), int(slot_groups[b])
+                    ):
+                        pair_excluded.append(
+                            (int(layout.representative_shapes[a]), int(layout.representative_shapes[b]))
+                        )
+                    else:
+                        has_unexcluded = True
+            if not has_unexcluded:
+                if owner_a < 0:
+                    static_filters.append((int(layout.representative_shapes[by_owner[owner_a][0]]), owner_b))
+                else:
+                    body_filters.append((owner_a, owner_b))
+            else:
+                geom_excludes.extend(pair_excluded)
+        else:
+            if owner_a < 0:
+                static_filters.append((int(layout.representative_shapes[by_owner[owner_a][0]]), owner_b))
+            else:
+                body_filters.append((owner_a, owner_b))
+            for a in by_owner[owner_a]:
+                for b in by_owner[owner_b]:
+                    if tuple(sorted((a, b))) in excluded_set or not _group_pair_allowed(
+                        int(slot_groups[a]), int(slot_groups[b])
+                    ):
+                        continue
+                    if (int(contype[a]) & int(affinity[b])) or (int(contype[b]) & int(affinity[a])):
+                        restored.append((int(layout.representative_shapes[a]), int(layout.representative_shapes[b])))
+    return masks, body_filters, static_filters, restored, geom_excludes

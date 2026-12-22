@@ -112,6 +112,48 @@ class TestHeightfield(unittest.TestCase):
         empty_model = newton.Model(device="cpu")
         self.assertEqual(empty_model.heightfield_count, 0)
 
+    @requires(*MUJOCO_MODULES)
+    def test_heightfield_raycast_matches_mujoco_nonplanar_cell(self):
+        """Native raycasts and MuJoCo see the same two triangles on a non-planar cell."""
+        import mujoco
+
+        builder = newton.ModelBuilder()
+        field = Heightfield(data=np.array([[0.0, 0.0], [0.0, 1.0]]), nrow=2, ncol=2, hx=0.5, hy=0.5)
+        field_shape = builder.add_shape_heightfield(heightfield=field)
+        body = builder.add_body(xform=wp.transform((3.0, 0.0, 1.0), wp.quat_identity()))
+        builder.add_shape_sphere(body, radius=0.1)
+        model = builder.finalize(device="cpu")
+        solver = SolverMuJoCo(model, use_mujoco_cpu=True)
+        mujoco.mj_forward(solver.mj_model, solver.mj_data)
+        points = np.array([[-0.25, -0.25, 2.0], [0.25, 0.25, 2.0]], dtype=np.float32)
+        directions = np.tile(np.array([0.0, 0.0, -1.0], dtype=np.float32), (len(points), 1))
+        distances = wp.empty(len(points), dtype=wp.float32, device="cpu")
+        shapes = wp.empty(len(points), dtype=wp.int32, device="cpu")
+        newton.intersect_ray(
+            model,
+            ray_origins=wp.array(points, dtype=wp.vec3, device="cpu"),
+            ray_directions=wp.array(directions, dtype=wp.vec3, device="cpu"),
+            ray_worlds=wp.zeros(len(points), dtype=wp.int32, device="cpu"),
+            out_dist=distances,
+            out_shape_id=shapes,
+        )
+        reference = [
+            mujoco.mj_ray(
+                solver.mj_model,
+                solver.mj_data,
+                point.astype(np.float64),
+                direction.astype(np.float64),
+                None,
+                1,
+                -1,
+                None,
+            )
+            for point, direction in zip(points, directions, strict=True)
+        ]
+        np.testing.assert_array_equal(shapes.numpy(), [field_shape, field_shape])
+        np.testing.assert_allclose(distances.numpy(), reference, atol=1e-5)
+        self.assertGreater(abs(float(reference[0] - (2.0 - 0.0))), 0.1)
+
     def test_mjcf_hfield_parsing(self):
         """Test parsing MJCF file with hfield asset."""
         mjcf = """
@@ -1413,6 +1455,26 @@ class TestHeightfield(unittest.TestCase):
         world = hfield.min_z + hfield.data * (hfield.max_z - hfield.min_z)
         expected = 0.5 * gx + 0.25 * gy
         assert_np_equal(world, expected.astype(np.float32), tol=1e-3)
+
+    def test_rasterize_flat_mesh_preserves_elevation(self):
+        """A horizontal surface must not acquire noise from ray-distance subtraction."""
+        for device in (["cpu", "cuda:0"] if wp.is_cuda_available() else ["cpu"]):
+            for z in (0.0, 1.125, -3.25):
+                with self.subTest(device=device, elevation=z), wp.ScopedDevice(device):
+                    vertices = np.array(
+                        [[-5.566, -5.359, z], [5.534, -5.359, z], [5.534, 5.641, z], [-5.566, 5.641, z]],
+                        dtype=np.float32,
+                    )
+                    mesh = wp.Mesh(
+                        points=wp.array(vertices, dtype=wp.vec3),
+                        indices=wp.array([0, 1, 2, 0, 2, 3], dtype=wp.int32),
+                    )
+                    heights, _ = newton.utils.rasterize_mesh_to_heightfield(mesh, resolution=0.1)
+                    np.testing.assert_array_equal(heights, np.full_like(heights, z))
+                    field, _ = newton.Heightfield.create_from_mesh(mesh, resolution=0.1)
+                    self.assertEqual(field.min_z, z)
+                    self.assertEqual(field.max_z, z)
+                    np.testing.assert_array_equal(field.data, np.zeros_like(field.data))
 
     def test_rasterize_mesh_rejects_small_max_cells_per_axis(self):
         """Reject a maximum grid dimension smaller than two."""

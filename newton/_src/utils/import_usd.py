@@ -34,6 +34,7 @@ from ..geometry import Mesh, ShapeFlags
 from ..sim.builder import ModelBuilder
 from ..sim.enums import JointTargetMode, JointType
 from ..sim.model import Model
+from ..solvers.mujoco.collision_masks import MUJOCO_COLLISION_MASK_DOMAIN_UNSET
 from ..solvers.mujoco.enums import EqType, _ActuatorBiasType, _ActuatorDynamicsType, _ActuatorGainType
 from ..solvers.mujoco.equality import _add_equality_constraint, _register_equality_constraint_attributes
 from ..solvers.mujoco.utils import (
@@ -318,6 +319,71 @@ def _import_usd_cameras(
             logger.info("Added camera %s (body %s) with id %s.", path, body, camera_id)
 
 
+def _restrict_to_collision_masks(builder: ModelBuilder, domain_attr: ModelBuilder.CustomAttribute, domain: int) -> None:
+    """Intersect one import's masks with builder-assigned collision groups."""
+    domain_shapes = [shape for shape, shape_domain in domain_attr.values.items() if shape_domain == domain]
+    contype = builder.custom_attributes["mujoco:contype"].values
+    conaffinity = builder.custom_attributes["mujoco:conaffinity"].values
+    classes: dict[tuple[int, int, int], list[int]] = {}
+    for shape in domain_shapes:
+        if not builder.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES:
+            continue
+        group = int(builder.shape_collision_group[shape])
+        if group == 0:
+            del domain_attr.values[shape]
+            continue
+        collision_type = int(contype[shape]) & 0xFFFFFFFF
+        collision_affinity = int(conaffinity[shape]) & 0xFFFFFFFF
+        if collision_type == 0 and collision_affinity == 0:
+            builder.shape_collision_group[shape] = 0
+            continue
+        classes.setdefault((collision_type, collision_affinity, group), []).append(shape)
+    if not classes:
+        return
+
+    keys = list(classes)
+    class_type = np.asarray([key[0] for key in keys], dtype=np.uint32)
+    class_affinity = np.asarray([key[1] for key in keys], dtype=np.uint32)
+    class_group = np.asarray([key[2] for key in keys], dtype=np.int64)
+    class_members_by_body = []
+    for key in keys:
+        by_body: dict[int, list[int]] = {}
+        for shape in classes[key]:
+            by_body.setdefault(builder.shape_body[shape], []).append(shape)
+        class_members_by_body.append(by_body)
+    masked = {shape for members in classes.values() for shape in members}
+    prefiltered = {
+        (min(shape_a, shape_b), max(shape_a, shape_b))
+        for shape_a, shape_b in builder._materialized_filter_template()
+        if shape_a in masked and shape_b in masked
+    }
+    masks_widen_groups = False
+    for i in range(len(keys)):
+        masks_allow = ((class_type[i] & class_affinity[i:]) != 0) | ((class_type[i:] & class_affinity[i]) != 0)
+        group, other_groups = class_group[i], class_group[i:]
+        groups_allow = ((group > 0) & ((other_groups == group) | (other_groups < 0))) | (
+            (group < 0) & (other_groups != group)
+        )
+        for offset in np.flatnonzero(groups_allow & ~masks_allow):
+            by_body_a, by_body_b = class_members_by_body[i], class_members_by_body[i + offset]
+            for body_a, members_a in by_body_a.items():
+                for body_b, members_b in by_body_b.items():
+                    if body_a == body_b or (offset == 0 and body_a > body_b):
+                        continue
+                    for shape_a, shape_b in itertools.product(members_a, members_b):
+                        pair = (min(shape_a, shape_b), max(shape_a, shape_b))
+                        if pair not in prefiltered:
+                            builder.add_shape_collision_filter_pair(*pair)
+        if not masks_widen_groups:
+            for offset in np.flatnonzero(~groups_allow & masks_allow):
+                if len(class_members_by_body[i].keys() | class_members_by_body[i + offset].keys()) > 1:
+                    masks_widen_groups = True
+                    break
+    if masks_widen_groups:
+        for shape in domain_shapes:
+            domain_attr.values.pop(shape, None)
+
+
 def parse_usd(
     builder: ModelBuilder,
     source: str | UsdStage,
@@ -360,6 +426,11 @@ def parse_usd(
     The USD description has to be either a path (file name or URL), or an existing USD stage instance that implements the `Stage <https://openusd.org/dev/api/class_usd_stage.html>`_ interface.
 
     See :ref:`usd_parsing` for more information.
+
+    When MuJoCo custom attributes are registered, colliders authoring both
+    ``mjc:contype`` and ``mjc:conaffinity`` preserve their 32-bit masks in a
+    mask domain local to this import. These masks also restrict Newton collision
+    groups and pairs; explicit ``physics:filteredPairs`` remain excluded.
 
     Args:
         builder: The :class:`ModelBuilder` to add the bodies and joints to.
@@ -457,7 +528,13 @@ def parse_usd(
         joint_ordering: The ordering of the joints in the simulation. Can be either "bfs" or "dfs" for breadth-first or depth-first search, or ``None`` to keep joints in the order in which they appear in the USD; an articulation that is split into several parts lists its joints part by part, the part attached to the world first. Default is "dfs".
         bodies_follow_joint_ordering: If True, the bodies are added to the builder in the same order as the joints (parent then child body). Otherwise, bodies are added in the order they appear in the USD. Default is True.
         skip_mesh_approximation: If True, mesh approximation is skipped. Otherwise, meshes are approximated according to the ``physics:approximation`` attribute defined on the UsdPhysicsMeshCollisionAPI (if it is defined), using the settings from :attr:`~newton.ModelBuilder.default_mesh_approximation_cfg`. Default is False.
-        load_sites: If True, sites (prims with ``NewtonSiteAPI`` or ``MjcSiteAPI``) are loaded as non-colliding reference points. If False, sites are ignored. Default is True.
+        load_sites: If True, sites (prims with ``NewtonSiteAPI`` or ``MjcSiteAPI``) are loaded as non-colliding
+            reference points. If False, sites are ignored. Default is True.
+            Sites with effective USD visibility ``invisible`` (including inherited visibility) or effective
+            purpose ``guide`` or ``render`` are hidden. Sites that are not effectively invisible and have
+            purpose ``default`` or ``proxy`` are marked visible. Hidden imported sites retain the
+            :attr:`~newton.ShapeFlags.SITE` flag and can be used as sensor frames.
+            Sites are loaded independently of the visual-shape loading options.
         load_cameras: If True, perspective ``UsdGeom.Camera`` prims are added as model cameras
             (see :meth:`~newton.ModelBuilder.add_camera`), attached to their nearest imported rigid-body
             ancestor or fixed in the world. A camera rendered by one ``UsdRender.Product`` has its aperture
@@ -471,6 +548,7 @@ def parse_usd(
         load_static_visual_shapes: If True, supported visual-only geometry outside
             rigid-body hierarchies is loaded as static shapes when
             ``load_visual_shapes`` is also True. Default is True.
+            Static sites are controlled independently by ``load_sites``.
         hide_collision_shapes: If True, collision shapes on bodies that already
             have visual-only geometry are hidden unconditionally, regardless of
             whether the collider has authored PBR material data. Default is False.
@@ -482,9 +560,12 @@ def parse_usd(
         convert_mjc_equality_constraints: Whether MuJoCo CONNECT and WELD equality schemas should be converted to
             Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
             loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
-            welds" in the articulation docs). If False, they are preserved only in the
-            ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-            ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
+            welds" in the articulation docs). A CONNECT to a non-rigid static frame uses a world endpoint,
+            and a CONNECT without a dynamic endpoint is skipped. If False, CONNECT and WELD constraints
+            are preserved only in ``model.mujoco.equality_constraint_*``. For native equalities, explicit
+            ``physics:collisionEnabled=false`` between two bodies adds a body collision filter. Joint
+            equalities, CONNECT/WELD with standalone static or world endpoints, and CONNECT with independent
+            second anchors remain native.
         mesh_maxhullvert: Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
         schema_resolvers: Resolver instances in priority order. Default is to only parse Newton-specific attributes.
             Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.
@@ -792,7 +873,7 @@ def parse_usd(
     _deformable_prims = _scout_deformable_prims(
         root_prim,
         ignore_paths,
-        collect_static_visuals=load_visual_shapes and load_static_visual_shapes,
+        collect_static_visuals=load_sites or (load_visual_shapes and load_static_visual_shapes),
     )
     deformable_visual_exclude_paths = set(_deformable_prims.native_physics_exclude_paths)
     native_exclude_paths = list(
@@ -1010,22 +1091,80 @@ def parse_usd(
         return bool(
             default_prim
             and default_prim.IsValid()
+            and default_prim.IsA(UsdGeom.Xformable)
             and target_path == str(default_prim.GetPath())
             and target_path not in path_body_map
+            and not default_prim.HasAPI(UsdPhysics.RigidBodyAPI)
         )
 
-    def _get_target_body_and_local_pos(target_path: str) -> tuple[int, wp.vec3] | None:
+    def _placed_target_point(prim: Usd.Prim, local_pos: wp.vec3) -> wp.vec3:
+        # Apply the placement before converting to float32, so small offsets at
+        # distant authored coordinates survive an import that moves them near the origin.
+        point = xform_cache.GetLocalToWorldTransform(prim).Transform(Gf.Vec3d(*local_pos))
+        rotation = incoming_world_xform.q
+        placement_quat = Gf.Quatd(float(rotation[3]), float(rotation[0]), float(rotation[1]), float(rotation[2]))
+        return wp.vec3(*(placement_quat.GetNormalized().Transform(point) + Gf.Vec3d(*incoming_world_xform.p)))
+
+    def _get_target_body_and_local_pos(
+        target_path: str, world_local_pos: wp.vec3, assigned_body_path: str
+    ) -> tuple[int, wp.vec3] | None:
         """Resolve a target to its body index and body-local position."""
-        if _is_world_target(target_path):
-            return (-1, wp.vec3())
+        # A descriptor can assign a static collider as well as a rigid body.
+        # An unavailable rigid owner must not fall back to an imported ancestor.
+        assigned_static = False
+        if assigned_body_path not in ("", "/") and assigned_body_path not in path_body_map:
+            assigned_prim = stage.GetPrimAtPath(assigned_body_path)
+            if not assigned_prim or assigned_prim.HasAPI(UsdPhysics.RigidBodyAPI):
+                return None
+            assigned_static = True
+        is_world_target = _is_world_target(target_path)
+        if is_world_target and not assigned_static and target_path in ("", "/"):
+            return (-1, wp.transform_point(incoming_world_xform, world_local_pos))
 
         target_prim = stage.GetPrimAtPath(target_path)
         if not target_prim or not target_prim.IsValid():
             return None
 
-        body_path = _get_rigid_body_ancestor_path(target_prim)
+        body_path = None
+        if not assigned_static:
+            body_path = (
+                assigned_body_path
+                if assigned_body_path not in ("", "/")
+                else _get_rigid_body_ancestor_path(target_prim)
+            )
+        if ignore_paths:
+            current = target_prim
+            while current and current.IsValid():
+                path = str(current.GetPath())
+                if any(re.match(pattern, path) for pattern in ignore_paths):
+                    return None
+                if path == body_path:
+                    break
+                current = current.GetParent()
+        # A default-prim collider is a world endpoint only if it was not ignored.
+        if is_world_target:
+            return (-1, _placed_target_point(target_prim, world_local_pos))
         if body_path is None:
-            return None
+            if (
+                not target_prim.IsActive()
+                or not target_prim.IsLoaded()
+                or not target_prim.IsDefined()
+                or not target_prim.IsA(UsdGeom.Xformable)
+                or not target_prim.GetPath().HasPrefix(root_prim.GetPath())
+            ):
+                return None
+            # An unimported rigid or deformable body is not a static world frame.
+            current = target_prim
+            while current and current.IsValid():
+                path = str(current.GetPath())
+                if (
+                    current.HasAPI(UsdPhysics.RigidBodyAPI)
+                    or _has_api_schema(current, "PhysicsDeformableBodyAPI")
+                    or path in deformable_visual_exclude_paths
+                ):
+                    return None
+                current = current.GetParent()
+            return (-1, _placed_target_point(target_prim, world_local_pos))
 
         body_idx = path_body_map.get(body_path, -1)
         if body_idx < 0:
@@ -1035,12 +1174,10 @@ def parse_usd(
             return (body_idx, wp.vec3())
 
         body_prim = stage.GetPrimAtPath(body_path)
-        # Subtract in double precision: float32 world poses lose small offsets far from the origin.
-        # usd.get_transform's rotation matches the imported body frame, also under shear and tiny scales.
         body_rot = usd.get_transform(body_prim, local=False, xform_cache=xform_cache).q
         body_quat = Gf.Quatd(float(body_rot[3]), float(body_rot[0]), float(body_rot[1]), float(body_rot[2]))
         body_pos = xform_cache.GetLocalToWorldTransform(body_prim).ExtractTranslation()
-        target_pos = xform_cache.GetLocalToWorldTransform(target_prim).ExtractTranslation()
+        target_pos = xform_cache.GetLocalToWorldTransform(target_prim).Transform(Gf.Vec3d(*world_local_pos))
         local_pos = body_quat.GetNormalized().GetInverse().Transform(target_pos - body_pos)
         return (body_idx, wp.vec3(*local_pos))
 
@@ -1052,6 +1189,7 @@ def parse_usd(
 
     def _resolve_equality_bodies(
         joint_prim: Usd.Prim,
+        joint_desc: UsdPhysics.JointDesc,
         joint_path: str,
         schema_name: str,
     ) -> tuple[tuple[int, wp.vec3] | None, tuple[int, wp.vec3] | None]:
@@ -1059,7 +1197,7 @@ def parse_usd(
 
         Returns ``(body0_info, body1_info)`` where each is
         ``(body_index, local_position)`` or ``None`` on failure.
-        An empty target list is interpreted as the world body (index -1).
+        An empty target list or a non-rigid static frame resolves to world (index -1).
         """
         target0 = _get_first_target(joint_prim, "physics:body0")
         target1 = _get_first_target(joint_prim, "physics:body1")
@@ -1072,9 +1210,15 @@ def parse_usd(
             )
             return None, None
 
-        # Empty target means world body (index -1).
-        body0_info = _get_target_body_and_local_pos(target0) if target0 else (-1, wp.vec3())
-        body1_info = _get_target_body_and_local_pos(target1) if target1 else (-1, wp.vec3())
+        # Static/site targets retain their full authored affine frame. USD
+        # initializes blocked local positions to zero when resolving joint frames.
+        joint = UsdPhysics.Joint(joint_prim)
+        pos0 = joint.GetLocalPos0Attr().Get()
+        pos1 = joint.GetLocalPos1Attr().Get()
+        local_pos0 = wp.vec3(*(pos0 if pos0 is not None else (0.0, 0.0, 0.0)))
+        local_pos1 = wp.vec3(*(pos1 if pos1 is not None else (0.0, 0.0, 0.0)))
+        body0_info = _get_target_body_and_local_pos(target0, local_pos0, str(joint_desc.body0))
+        body1_info = _get_target_body_and_local_pos(target1, local_pos1, str(joint_desc.body1))
 
         if body0_info is None or body1_info is None:
             failed_targets = []
@@ -1252,7 +1396,9 @@ def parse_usd(
         shape_id = -1
 
         visual_shape_cfg_for_prim = copy.copy(visual_shape_cfg)
-        visual_shape_cfg_for_prim.is_visible = is_site or visuals.is_viewport_drawn(prim)
+        visual_shape_cfg_for_prim.is_visible = visuals.is_viewport_drawn(prim)
+        if is_site:
+            visual_shape_cfg_for_prim.mark_as_site()
         material_props = visuals.get_material_props_cached(prim)
         shape_color = material_props.get("color")
         shape_visual_kwargs = {}
@@ -1277,7 +1423,6 @@ def parse_usd(
                     hz=side_lengths[2] / 2,
                     cfg=visual_shape_cfg_for_prim,
                     color=shape_color,
-                    as_site=is_site,
                     label=path_name,
                     **shape_visual_kwargs,
                 )
@@ -1291,7 +1436,6 @@ def parse_usd(
                     radius=radius,
                     cfg=visual_shape_cfg_for_prim,
                     color=shape_color,
-                    as_site=is_site,
                     label=path_name,
                     **shape_visual_kwargs,
                 )
@@ -1324,7 +1468,6 @@ def parse_usd(
                     half_height=half_height,
                     cfg=visual_shape_cfg_for_prim,
                     color=shape_color,
-                    as_site=is_site,
                     label=path_name,
                     **shape_visual_kwargs,
                 )
@@ -1342,7 +1485,6 @@ def parse_usd(
                     half_height=half_height,
                     cfg=visual_shape_cfg_for_prim,
                     color=shape_color,
-                    as_site=is_site,
                     label=path_name,
                     **shape_visual_kwargs,
                 )
@@ -1360,7 +1502,6 @@ def parse_usd(
                     half_height=half_height,
                     cfg=visual_shape_cfg_for_prim,
                     color=shape_color,
-                    as_site=is_site,
                     label=path_name,
                     **shape_visual_kwargs,
                 )
@@ -1775,6 +1916,18 @@ def parse_usd(
     builder_custom_attr_shape: list[ModelBuilder.CustomAttribute] = builder.get_custom_attributes_by_frequency(
         [AttributeFrequency.SHAPE]
     )
+    # Mask bits are local to one imported asset, just as for add_mjcf().
+    collision_mask_domain_key = "mujoco:collision_mask_domain"
+    collision_mask_domain_attr = builder.custom_attributes.get(collision_mask_domain_key)
+    collision_mask_domain = (
+        max(
+            (int(value) for value in collision_mask_domain_attr.values.values()),
+            default=MUJOCO_COLLISION_MASK_DOMAIN_UNSET,
+        )
+        + 1
+        if collision_mask_domain_attr is not None
+        else MUJOCO_COLLISION_MASK_DOMAIN_UNSET
+    )
     builder_custom_attr_body: list[ModelBuilder.CustomAttribute] = builder.get_custom_attributes_by_frequency(
         [AttributeFrequency.BODY]
     )
@@ -2104,15 +2257,32 @@ def parse_usd(
         )
         for joint_path, joint_desc in joint_descriptions.items()
     )
+    articulation_roots = (
+        set(ret_dict[UsdPhysics.ObjectType.Articulation][0]) if override_root_xform and not no_articulations else set()
+    )
 
     # insert remaining bodies that were not part of any articulation so far
     # (root joints for these bodies will be added after mass properties are resolved)
     for path, rigid_body_desc in body_specs.items():
         key = str(path)
+        body_root_path = Sdf.Path(path).GetParentPath()
+        while body_root_path != Sdf.Path.emptyPath and body_root_path not in articulation_roots:
+            body_root_path = body_root_path.GetParentPath()
+        root_xform = (
+            usd.get_transform(stage.GetPrimAtPath(body_root_path), local=False, xform_cache=xform_cache)
+            if body_root_path in articulation_roots
+            else None
+        )
+        origin = None
+        if root_xform is not None:
+            body_world = usd.get_transform(stage.GetPrimAtPath(path), local=False, xform_cache=xform_cache)
+            origin = incoming_world_xform * wp.transform_inverse(root_xform) * body_world
         body_id: int = parse_body(  # pyright: ignore[reportAssignmentType]
             rigid_body_desc,
             stage.GetPrimAtPath(path),
             incoming_xform=incoming_world_xform,
+            articulation_root_xform=root_xform,
+            origin=origin,
             add_body_to_builder=True,
         )
 
@@ -2243,7 +2413,7 @@ def parse_usd(
     # The import scout collected supported visual leaf candidates during its existing
     # instance-proxy walk. Body visuals were already loaded by add_body(), so only untouched
     # static candidates need geometry/material work here.
-    if load_visual_shapes and load_static_visual_shapes:
+    if load_sites or (load_visual_shapes and load_static_visual_shapes):
         rigid_body_paths = {
             str(path)
             for path in ret_dict.get(UsdPhysics.ObjectType.RigidBody, ((), ()))[0]
@@ -2261,7 +2431,9 @@ def parse_usd(
             path = str(prim.GetPath())
             if path in deformable_visual_exclude_paths or path in path_shape_map or _is_in_rigid_body_hierarchy(path):
                 continue
-            _load_visual_shapes_impl(-1, prim, recurse=False)
+            _load_visual_shapes_impl(
+                -1, prim, allow_visual_shapes=load_visual_shapes and load_static_visual_shapes, recurse=False
+            )
 
     # OpenUSD groups are allow-by-default filters and cannot be represented by Newton's
     # equality-based collision group IDs, so their disabled pairs are lowered explicitly after
@@ -2283,6 +2455,7 @@ def parse_usd(
         path_shape_map=path_shape_map,
         path_shape_scale=path_shape_scale,
         builder_custom_attr_shape=builder_custom_attr_shape,
+        collision_mask_domain=collision_mask_domain if collision_mask_domain_attr is not None else None,
         bodies_with_visual_shapes=bodies_with_visual_shapes,
         incoming_world_xform=incoming_world_xform,
         usd_axis_to_axis=usd_axis_to_axis,
@@ -2397,14 +2570,23 @@ def parse_usd(
 
     add_base_articulations(bodies_to_articulate)
 
-    def initialize_free_joint_velocities() -> None:
-        imported_bodies = set(path_body_map.values())
+    def initialize_free_joint_properties() -> None:
+        imported_body_paths = {body_id: path for path, body_id in path_body_map.items()}
         for joint_id, joint_type in enumerate(builder.joint_type):
             if joint_type != JointType.FREE:
                 continue
             child = builder.joint_child[joint_id]
-            if child not in imported_bodies:
+            if child not in imported_body_paths:
                 continue
+
+            # A floating USD body has no joint prim. Its per-axis armature
+            # attributes describe the generated FREE joint, not body inertia.
+            body_prim = stage.GetPrimAtPath(imported_body_paths[child])
+            qd_start = builder.joint_qd_start[joint_id]
+            for axis_index, axis_name in enumerate(("transX", "transY", "transZ", "rotX", "rotY", "rotZ")):
+                armature = R.get_value(body_prim, PrimType.BODY, f"{axis_name}_armature")
+                if armature is not None:
+                    builder.joint_armature[qd_start + axis_index] = armature
 
             child_qd = builder.body_qd[child]
             linear_velocity = wp.spatial_top(child_qd)
@@ -2537,6 +2719,10 @@ def parse_usd(
         body_owner=_deformable_prims.body_owner,
     )
 
+    # Intersect authored masks with USD and builder collision restrictions.
+    if collision_mask_domain_attr is not None:
+        _restrict_to_collision_masks(builder, collision_mask_domain_attr, collision_mask_domain)
+
     def _resolve_newton_mimic(joint_prim: Usd.Prim) -> tuple[Sdf.Path | None, float, float]:
         """Resolve the mimic leader joint and coefficients from a follower joint prim.
 
@@ -2583,6 +2769,27 @@ def parse_usd(
     # builder's collapse logic can remap body/joint indices and adjust anchors/relposes
     # for any bodies that get merged.
     def _parse_mjc_equality_constraints():
+        articulated_bodies = {
+            body
+            for joint, articulation in enumerate(builder.joint_articulation)
+            if articulation >= 0
+            for body in (builder.joint_parent[joint], builder.joint_child[joint])
+        }
+        static_equality_bodies = {
+            body for body, mass in enumerate(builder.body_mass) if mass <= 0.0 and body not in articulated_bodies
+        }
+        # Collider-derived mass does not make a world-fixed body dynamic.
+        # USD exporters can omit mass/density on otherwise static hardware.
+        static_equality_bodies.update(
+            child
+            for joint, child in enumerate(builder.joint_child)
+            if builder.joint_parent[joint] == -1
+            and builder.joint_type[joint] == JointType.FIXED
+            and builder.joint_articulation[joint] == -1
+            and child not in articulated_bodies
+        )
+        static_equality_bodies.add(-1)
+
         def add_converted_loop_joint(
             eq_type: EqType,
             body1: int,
@@ -2626,6 +2833,24 @@ def parse_usd(
 
             path_joint_map[joint_path] = joint_idx
 
+        def world_joint_pose(joint_prim: Usd.Prim, target_path: str, side: int) -> wp.transform:
+            local_pos = wp.vec3(*joint_prim.GetAttribute(f"physics:localPos{side}").Get())
+            local_rot = usd.value_to_warp(joint_prim.GetAttribute(f"physics:localRot{side}").Get())
+            local_pose = wp.transform(local_pos, local_rot)
+            if target_path in ("", "/"):
+                target_mat = _xform_to_mat44(incoming_world_xform)
+            else:
+                target_mat = _get_prim_world_mat(stage.GetPrimAtPath(target_path), None, incoming_world_xform)
+            # Non-uniform scale followed by a rotated local joint can introduce
+            # shear. Strip it from the full frame using USD's rigid-pose rule,
+            # but retain the full affine translation (including local offsets).
+            composed = Gf.Matrix4d(
+                np.array(target_mat @ _xform_to_mat44(local_pose), dtype=float).reshape(4, 4).T.tolist()
+            )
+            position = wp.vec3(*composed.ExtractTranslation())
+            rotation = usd.value_to_warp(composed.RemoveScaleShear().ExtractRotationQuat())
+            return wp.transform(position, rotation)
+
         for joint_path, joint_desc in joint_descriptions.items():
             joint_prim = stage.GetPrimAtPath(joint_path)
             if not joint_prim or not joint_prim.IsValid():
@@ -2652,25 +2877,41 @@ def parse_usd(
 
             if is_connect or is_weld:
                 schema_name = "MjcEqualityConnectAPI" if is_connect else "MjcEqualityWeldAPI"
-                body0_info, body1_info = _resolve_equality_bodies(joint_prim, joint_path, schema_name)
+                body0_info, body1_info = _resolve_equality_bodies(joint_prim, joint_desc, joint_path, schema_name)
                 if body0_info is None or body1_info is None:
                     continue
 
                 body0_idx, site0_local_pos = body0_info
                 body1_idx, site1_local_pos = body1_info
+                filter_native_bodies = (
+                    -1 not in (body0_idx, body1_idx)
+                    and body0_idx != body1_idx
+                    and _joints._collision_enabled_authored(joint_prim)
+                    and not joint_desc.collisionEnabled
+                )
                 target0 = _get_first_target(joint_prim, "physics:body0")
                 target1 = _get_first_target(joint_prim, "physics:body1")
 
                 if is_connect:
-                    # Use the authored localPose0 when target0 is a known body or the world
-                    # (empty target means world); fall back to the site-derived local position
-                    # only when target0 is a site prim that is not itself a body.
-                    anchor = (
-                        wp.vec3(*joint_desc.localPose0Position)
-                        if (_is_world_target(target0) or target0 in path_body_map)
-                        else site0_local_pos
+                    if body0_idx == body1_idx == -1:
+                        logger.warning("MuJoCo equality %r has no dynamic body; skipping.", joint_path)
+                        continue
+                    # Rigid-body local poses remain authoritative; static/world
+                    # endpoints already include their authored/import transforms.
+                    anchor = wp.vec3(*joint_desc.localPose0Position) if target0 in path_body_map else site0_local_pos
+                    local_pos1_attr = UsdPhysics.Joint(joint_prim).GetLocalPos1Attr()
+                    has_anchor2 = bool(local_pos1_attr and local_pos1_attr.HasAuthoredValueOpinion()) or bool(
+                        target1 and target1 not in path_body_map
                     )
-                    if convert_mjc_equality_constraints:
+                    anchor2 = wp.vec3(*joint_desc.localPose1Position) if target1 in path_body_map else site1_local_pos
+                    # Standalone static/world endpoints have no articulation loop
+                    # target. Preserve their authoritative native equality instead.
+                    convert_connect = (
+                        convert_mjc_equality_constraints
+                        and not has_anchor2
+                        and not (body0_idx in static_equality_bodies or body1_idx in static_equality_bodies)
+                    )
+                    if convert_connect:
                         add_converted_loop_joint(
                             EqType.CONNECT,
                             body0_idx,
@@ -2685,12 +2926,15 @@ def parse_usd(
                             joint_desc,
                         )
                     else:
+                        if filter_native_bodies:
+                            builder.add_body_collision_filter_pair(body0_idx, body1_idx)
                         _add_equality_constraint(
                             builder,
                             constraint_type=EqType.CONNECT,
                             body1=body0_idx,
                             body2=body1_idx,
                             anchor=anchor,
+                            anchor2=anchor2 if has_anchor2 else None,
                             label=joint_path,
                             enabled=enabled,
                             custom_attributes=eq_custom_attrs,
@@ -2700,23 +2944,28 @@ def parse_usd(
                     local_rot1 = usd.value_to_warp(joint_desc.localPose1Orientation)
                     local_pos0 = wp.vec3(*joint_desc.localPose0Position)
                     local_pos1 = wp.vec3(*joint_desc.localPose1Position)
-                    # MuJoCo weld anchors are authored on the body1 side. Direct
-                    # body/world targets use localPose1; site targets use the site position.
-                    anchor = (
-                        wp.vec3(*joint_desc.localPose1Position)
-                        if (_is_world_target(target1) or target1 in path_body_map)
-                        else site1_local_pos
-                    )
+                    if body0_idx < 0:
+                        world_pose0 = world_joint_pose(joint_prim, target0, 0)
+                        local_pos0, local_rot0 = world_pose0.p, world_pose0.q
+                    if body1_idx < 0:
+                        world_pose1 = world_joint_pose(joint_prim, target1, 1)
+                        local_pos1, local_rot1 = world_pose1.p, world_pose1.q
+                    # Native WELD anchors live in the second endpoint's frame.
+                    # Static endpoints use their complete transformed joint pose.
+                    anchor = local_pos1 if body1_idx < 0 or target1 in path_body_map else site1_local_pos
                     relpose_rot = local_rot0 * wp.quat_inverse(local_rot1)
-                    # MuJoCo's weld holds the anchor at relpose's position in body0's frame (not body1's origin
-                    # there), so use where the anchor sits when the joint's two frames coincide.
-                    relpose_pos = local_pos0 + wp.quat_rotate(relpose_rot, anchor - local_pos1)
+                    # MuJoCo holds the body2 anchor at relpose.p in body1's frame.
+                    # Both positions must describe the authored joint frames.
+                    relpose_pos = local_pos0
                     torquescale_attr = joint_prim.GetAttribute("mjc:torqueScale")
                     torquescale = (
                         float(torquescale_attr.Get()) if torquescale_attr and torquescale_attr.HasValue() else 1.0
                     )
                     relpose = wp.transform(relpose_pos, relpose_rot)
-                    if convert_mjc_equality_constraints:
+                    convert_weld = convert_mjc_equality_constraints and not (
+                        body0_idx in static_equality_bodies or body1_idx in static_equality_bodies
+                    )
+                    if convert_weld:
                         add_converted_loop_joint(
                             EqType.WELD,
                             body0_idx,
@@ -2731,6 +2980,8 @@ def parse_usd(
                             joint_desc,
                         )
                     else:
+                        if filter_native_bodies:
+                            builder.add_body_collision_filter_pair(body0_idx, body1_idx)
                         _add_equality_constraint(
                             builder,
                             constraint_type=EqType.WELD,
@@ -2849,7 +3100,7 @@ def parse_usd(
             if old_label is not None and old_label in new_label_to_idx:
                 path_joint_map[path] = new_label_to_idx[old_label]
 
-    initialize_free_joint_velocities()
+    initialize_free_joint_properties()
 
     # Cameras are imported after collapse_fixed_joints so their parent body indices are final.
     path_camera_map: dict[str, int] = {}

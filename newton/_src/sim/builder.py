@@ -4927,6 +4927,19 @@ class ModelBuilder:
             values = destination("anchor", targets)
             for target, point in zip(targets.ravel().tolist(), points.reshape(-1, 3), strict=True):
                 values[target] = wp.vec3.from_buffer_copy(point)
+        # The optional second CONNECT anchor is expressed in the second
+        # endpoint's frame, independently of the first anchor.
+        world_anchor2 = np.flatnonzero(
+            on_bodies & (kind == EqType.CONNECT) & (body2 < 0) & np.asarray(source("has_anchor2"), dtype=bool)
+        )
+        if len(world_anchor2):
+            anchors2 = source("anchor2")
+            points = pack_warp_values([anchors2[row] for row in world_anchor2.tolist()], wp.vec3)
+            points = quat_rotate_rows(xforms[:, None, 3:], points[None]) + xforms[:, None, :3]
+            targets = starts[:, None] + world_anchor2[None]
+            values = destination("anchor2", targets)
+            for target, point in zip(targets.ravel().tolist(), points.reshape(-1, 3), strict=True):
+                values[target] = wp.vec3.from_buffer_copy(point)
         welded = np.concatenate((world_first, world_second))
         if len(welded):
             relposes = source("relpose")
@@ -5622,7 +5635,13 @@ class ModelBuilder:
             joint_ordering: The ordering of the joints in the simulation. Can be either "bfs" or "dfs" for breadth-first or depth-first search, or ``None`` to keep joints in the order in which they appear in the USD; an articulation that is split into several parts lists its joints part by part, the part attached to the world first. Default is "dfs".
             bodies_follow_joint_ordering: If True, the bodies are added to the builder in the same order as the joints (parent then child body). Otherwise, bodies are added in the order they appear in the USD. Default is True.
             skip_mesh_approximation: If True, mesh approximation is skipped. Otherwise, meshes are approximated according to the ``physics:approximation`` attribute defined on the UsdPhysicsMeshCollisionAPI (if it is defined), using the settings from :attr:`~newton.ModelBuilder.default_mesh_approximation_cfg`. Default is False.
-            load_sites: If True, sites (prims with ``NewtonSiteAPI`` or ``MjcSiteAPI``) are loaded as non-colliding reference points. If False, sites are ignored. Default is True.
+            load_sites: If True, sites (prims with ``NewtonSiteAPI`` or ``MjcSiteAPI``) are loaded as non-colliding
+                reference points. If False, sites are ignored. Default is True.
+                Sites with effective USD visibility ``invisible`` (including inherited visibility) or effective
+                purpose ``guide`` or ``render`` are hidden. Sites that are not effectively invisible and have
+                purpose ``default`` or ``proxy`` are marked visible. Hidden imported sites retain the
+                :attr:`~newton.ShapeFlags.SITE` flag and can be used as sensor frames.
+                Sites are loaded independently of the visual-shape loading options.
             load_cameras: If True, perspective ``UsdGeom.Camera`` prims are added as model cameras
                 (see :meth:`~newton.ModelBuilder.add_camera`), attached to their nearest imported rigid-body
                 ancestor or fixed in the world. A camera rendered by one ``UsdRender.Product`` has its aperture
@@ -5636,6 +5655,7 @@ class ModelBuilder:
             load_static_visual_shapes: If True, supported visual-only geometry outside
                 rigid-body hierarchies is loaded as static shapes when
                 ``load_visual_shapes`` is also True. Default is True.
+                Static sites are controlled independently by ``load_sites``.
             hide_collision_shapes: If True, collision shapes on bodies that already
                 have visual-only geometry are hidden unconditionally, regardless of
                 whether the collider has authored PBR material data. Default is False.
@@ -5647,9 +5667,12 @@ class ModelBuilder:
             convert_mjc_equality_constraints: Whether MuJoCo CONNECT and WELD equality schemas should be converted to
                 Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
                 loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
-                welds" in the articulation docs). If False, they are preserved only in the
-                ``mujoco:equality_constraint`` custom-attribute namespace and finalize under
-                ``model.mujoco.equality_constraint_*``. Joint equalities are always preserved this way.
+                welds" in the articulation docs). A CONNECT to a non-rigid static frame uses a world endpoint,
+                and a CONNECT without a dynamic endpoint is skipped. If False, CONNECT and WELD constraints
+                are preserved only in ``model.mujoco.equality_constraint_*``. For native equalities, explicit
+                ``physics:collisionEnabled=false`` between two bodies adds a body collision filter. Joint
+                equalities, CONNECT/WELD with standalone static or world endpoints, and CONNECT with independent
+                second anchors remain native.
             mesh_maxhullvert: Maximum vertices for convex hull approximation of meshes. Note that an authored ``newton:maxHullVertices`` attribute on any shape with a ``NewtonMeshCollisionAPI`` will take priority over this value.
             schema_resolvers: Resolver instances in priority order. Default is to only parse Newton-specific attributes.
                 Schema resolvers collect per-prim "solver-specific" attributes, see :ref:`schema_resolvers` for more information.

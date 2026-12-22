@@ -187,6 +187,17 @@ class RenderConfig:
     max_distance: float = 1000.0
     """Maximum ray distance [m]."""
 
+    max_alpha_rejections: int = 8
+    """Maximum transparent or culled triangle rejections per primary or shadow ray.
+
+    If another candidate must be rejected after this budget is spent, the
+    affected pixel is cleared and marked in
+    :attr:`~newton.sensors.SensorCamera.alpha_truncated_image`.
+
+    Accepted surfaces win exact distance ties; only rejected cutouts strictly
+    closer than the nearest accepted surface consume the budget.
+    """
+
     gaussians_mode: GaussianRenderMode = GaussianRenderMode.FAST
     """Gaussian splatting render mode (see :class:`GaussianRenderMode`)."""
 
@@ -206,6 +217,7 @@ class RenderState:
     has_world_indices: bool = False
     has_shape_textures: bool = False
     has_triangle_mesh_textures: bool = False
+    has_cutouts: bool = False
     render_color: bool = False
     render_depth: bool = False
     render_forward_depth: bool = False
@@ -213,6 +225,7 @@ class RenderState:
     render_normal: bool = False
     render_albedo: bool = False
     render_hdr_color: bool = False
+    render_alpha_truncated: bool = False
     has_view_clip: bool = False
 
 

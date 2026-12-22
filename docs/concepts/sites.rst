@@ -145,6 +145,16 @@ schema applied to geometric primitives. Both schemas are recognized equivalently
 by the importer; ``NewtonSiteAPI`` is preferred for new content,
 while ``MjcSiteAPI`` continues to be supported for MuJoCo-derived assets.
 
+Imported sites follow USD viewport visibility. A site is hidden when its effective
+``visibility`` is ``invisible`` (including when inherited from an ancestor), or its
+effective ``purpose`` is ``guide`` or ``render``. A site that is not effectively
+invisible and has purpose ``default`` or ``proxy`` is marked visible. Purpose may
+be inherited, but a site can override it; for example, a ``proxy`` site beneath
+a ``guide`` parent is visible.
+
+An imported hidden site still has the :attr:`~newton.ShapeFlags.SITE` flag and can
+be used as a sensor frame. Hiding a site does not skip it.
+
 .. code-block:: usda
 
    def Xform "robot" (
@@ -172,6 +182,8 @@ Similar to MJCF import, you can control whether sites and visual shapes are load
    builder.add_usd("robot.usda", load_sites=False, load_visual_shapes=False)
 
 By default, both ``load_sites`` and ``load_visual_shapes`` are set to ``True``.
+Sites under rigid bodies and static sites are controlled by ``load_sites``
+independently of the visual-shape loading options.
 
 Using Sites with Sensors
 ------------------------

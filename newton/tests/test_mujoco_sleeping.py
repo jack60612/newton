@@ -277,6 +277,129 @@ class TestMuJoCoSleeping(unittest.TestCase):
         self.assertEqual(int(solver.mjw_data.nv_awake.numpy()[0]), 3)
         np.testing.assert_array_equal(solver.mjw_data.overflow.numpy(), [0])
 
+    def test_preserving_sleep_on_forward_keeps_rest_and_wakes_edits(self):
+        with wp.ScopedDevice("cuda:0"):
+            model = _build_sleep_model(world_count=2)
+            solver = SolverMuJoCo(model, enable_sleeping=True, iterations=2, disable_contacts=True)
+            state = model.state()
+            control = model.control()
+            contacts = newton.CollisionPipeline(model).contacts()
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            for _ in range(20):
+                solver.step(state, state, control, contacts, 0.002)
+
+            np.testing.assert_array_equal(solver.mjw_data.ntree_awake.numpy(), [0, 0])
+            qpos = solver.mjw_data.qpos.numpy().copy()
+            qvel = solver.mjw_data.qvel.numpy().copy()
+            asleep = solver.mjw_data.tree_asleep.numpy().copy()
+            solver.mjw_data.overflow.fill_(64)
+            mask = wp.array([True, False, False], dtype=wp.bool, device=model.device)
+
+            # An unchanged authored state is not a reason to wake a tree,
+            # even when it fell asleep after model initialization.
+            solver.reset(state, world_mask=mask, flags=0, preserve_sleep=True)
+            np.testing.assert_array_equal(solver.mjw_data.ntree_awake.numpy(), [0, 0])
+            np.testing.assert_array_equal(solver.mjw_data.tree_asleep.numpy(), asleep)
+            np.testing.assert_array_equal(solver.mjw_data.qpos.numpy().view(np.uint8), qpos.view(np.uint8))
+            np.testing.assert_array_equal(solver.mjw_data.qvel.numpy().view(np.uint8), qvel.view(np.uint8))
+            np.testing.assert_array_equal(solver.mjw_data.overflow.numpy(), [0, 64])
+
+            # An edit wakes only its selected world; another sleeping world is
+            # neither updated nor implicitly frozen.
+            edited = state.joint_q.numpy()
+            edited[:] = [0.2, 0.3]
+            state.joint_q.assign(edited)
+            solver.reset(state, world_mask=mask, flags=0, preserve_sleep=True)
+            np.testing.assert_array_equal(solver.mjw_data.ntree_awake.numpy(), [1, 0])
+            np.testing.assert_array_equal(solver.mjw_data.qpos.numpy()[1], qpos[1])
+            edited[1] = qpos[1, 0]
+            state.joint_q.assign(edited)
+            velocity = state.joint_qd.numpy()
+            velocity[1] = 0.2
+            state.joint_qd.assign(velocity)
+            solver.step(state, state, control, contacts, 0.002)
+            np.testing.assert_array_equal(solver.mjw_data.ntree_awake.numpy(), [1, 1])
+
+    def test_reset_rebuilds_discrete_factors_before_restoring_sleep(self):
+        from mujoco_warp._src import sparse_newton_cusolver
+
+        # The row-space path needs at least 256 DOFs. Two trees share a tendon;
+        # the others make the model large without increasing articulation depth.
+        bodies = []
+        for i in range(256):
+            policy = ' sleep="never"' if i == 0 else ' sleep="allowed"'
+            bodies.append(
+                f'<body name="b{i}" pos="{i * 0.1} 0 0"{policy}>'
+                f'<joint name="j{i}" type="hinge" axis="0 0 1"/>'
+                '<geom type="sphere" size=".01" mass="1"/></body>'
+            )
+        xml = (
+            '<mujoco><option gravity="0 0 0" integrator="discrete" cone="elliptic" jacobian="sparse"/>'
+            f"<worldbody>{''.join(bodies)}</worldbody>"
+            '<tendon><fixed name="coupled" stiffness="1" damping=".1" armature=".01">'
+            '<joint joint="j1" coef="1"/><joint joint="j2" coef="-1"/>'
+            "</fixed></tendon></mujoco>"
+        )
+
+        with wp.ScopedDevice("cuda:0"):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            builder.add_mjcf(xml)
+            model = builder.finalize()
+            options = dict(
+                enable_sleeping=True,
+                integrator="discrete",
+                cone="elliptic",
+                jacobian="sparse",
+                newton_row_capacity=64,
+                iterations=2,
+                disable_contacts=True,
+            )
+            original = SolverMuJoCo(model, **options)
+            state = model.state()
+            velocity = state.joint_qd.numpy()
+            velocity[0] = 0.1
+            state.joint_qd.assign(velocity)
+            control = model.control()
+            contacts = newton.CollisionPipeline(model).contacts()
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            assert sparse_newton_cusolver.use_row_newton(original.mjw_model, original.mjw_data)
+            for _ in range(20):
+                original.step(state, state, control, contacts, 0.002)
+            assert int(original.mjw_data.ntree_awake.numpy()[0]) == 1
+
+            fields = (
+                "time",
+                "qpos",
+                "qvel",
+                "qacc_warmstart",
+                "qacc_constraint",
+                "solver_niter",
+                "tree_asleep",
+                "tree_awake",
+                "ntree_awake",
+                "body_awake",
+                "body_awake_ind",
+                "nbody_awake",
+                "dof_awake_ind",
+                "nv_awake",
+            )
+            snapshot = {name: wp.clone(getattr(original.mjw_data, name)) for name in fields}
+            restored_state = model.state()
+            wp.copy(restored_state.joint_q, state.joint_q)
+            wp.copy(restored_state.joint_qd, state.joint_qd)
+            restored = SolverMuJoCo(model, **options)
+            restored.reset(restored_state, flags=0, preserve_sleep=True)
+            for name, saved in snapshot.items():
+                wp.copy(getattr(restored.mjw_data, name), saved)
+
+            original.step(state, state, control, contacts, 0.002)
+            restored.step(restored_state, restored_state, control, contacts, 0.002)
+            np.testing.assert_array_equal(restored.mjw_data.overflow.numpy(), [0])
+            for name in ("qpos", "qvel", "tree_asleep"):
+                expected = getattr(original.mjw_data, name).numpy()
+                actual = getattr(restored.mjw_data, name).numpy()
+                np.testing.assert_array_equal(actual.view(np.uint8), expected.view(np.uint8))
+
     def test_reset_rebuilds_initially_sleeping_tree_state(self):
         model = _build_imported_sleep_policy_model()
         solver = SolverMuJoCo(model, nvmax=3, iterations=2, disable_contacts=True)
@@ -498,6 +621,261 @@ class TestMuJoCoSleeping(unittest.TestCase):
         np.testing.assert_array_equal(solver.mjw_data.qpos.numpy(), qpos_before)
         np.testing.assert_array_equal(solver.mjw_data.qvel.numpy(), qvel_before)
         np.testing.assert_array_equal(solver.mjw_data.tree_asleep.numpy(), tree_asleep_before)
+
+    def test_inplace_step_syncs_zero_velocity_on_sleep_and_stays_asleep(self):
+        model = _build_sleep_model()
+        solver = SolverMuJoCo(
+            model, enable_sleeping=True, nvmax=1, sleep_tolerance=1.0e-3, iterations=2, disable_contacts=True
+        )
+        state = model.state()
+        control = model.control()
+        collision_pipeline = newton.CollisionPipeline(model)
+        contacts = collision_pipeline.contacts()
+        qd = state.joint_qd.numpy()
+        qd[0] = 5.0e-4
+        state.joint_qd.assign(qd)
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+
+        for _ in range(20):
+            solver.step(state, state, control, contacts, 0.002)
+            if int(solver.mjw_data.ntree_awake.numpy()[0]) == 0:
+                break
+
+        self.assertEqual(int(solver.mjw_data.ntree_awake.numpy()[0]), 0)
+        np.testing.assert_array_equal(state.joint_qd.numpy(), 0.0)
+        np.testing.assert_array_equal(state.body_qd.numpy(), 0.0)
+
+        for _ in range(25):
+            solver.step(state, state, control, contacts, 0.002)
+            self.assertEqual(int(solver.mjw_data.ntree_awake.numpy()[0]), 0)
+
+    def test_joint_velocity_update_wakes_only_affected_tree(self):
+        model = _build_selective_wake_model()
+        solver = SolverMuJoCo(model, enable_sleeping=True, nvmax=3, iterations=2, disable_contacts=True)
+        state = model.state()
+        control = model.control()
+        collision_pipeline = newton.CollisionPipeline(model)
+        contacts = collision_pipeline.contacts()
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+
+        qd = state.joint_qd.numpy()
+        qd[1] = 0.25
+        state.joint_qd.assign(qd)
+        solver.step(state, state, control, contacts, 0.002)
+
+        np.testing.assert_array_equal(solver.mjw_data.tree_asleep.numpy()[0] < 0, [True, True, False])
+        self.assertEqual(int(solver.mjw_data.nv_awake.numpy()[0]), 2)
+
+    def test_distant_asleep_free_body_stays_asleep_across_sync(self):
+        builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+        SolverMuJoCo.register_custom_attributes(builder)
+        awake_body = builder.add_link(
+            xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()),
+            mass=1.0,
+            inertia=wp.mat33(np.eye(3)),
+            custom_attributes={"mujoco:sleep_policy": SolverMuJoCo.SleepPolicy.NEVER},
+        )
+        builder.add_articulation([builder.add_joint_revolute(parent=-1, child=awake_body, axis=(0.0, 0.0, 1.0))])
+        distant_body = builder.add_link(
+            xform=wp.transform((200.0, -40.0, -5.0), wp.quat_identity()),
+            mass=1.0,
+            inertia=wp.mat33(np.eye(3)),
+            custom_attributes={"mujoco:sleep_policy": SolverMuJoCo.SleepPolicy.INIT},
+        )
+        builder.add_articulation([builder.add_joint_free(child=distant_body)])
+        model = builder.finalize()
+        solver = SolverMuJoCo(model, enable_sleeping=True, iterations=2, disable_contacts=True)
+        state = model.state()
+        control = model.control()
+        contacts = newton.CollisionPipeline(model).contacts()
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+
+        for _ in range(15):
+            solver.step(state, state, control, contacts, 0.002)
+            np.testing.assert_array_equal(solver.mjw_data.tree_asleep.numpy()[0] < 0, [True, False])
+
+    def _check_partial_sleep_fk(self, with_mocap: bool):
+        """Captured in-place steps preserve full FK through sleep, edits, wake, and reset."""
+        if wp.get_cuda_device_count() == 0:
+            self.skipTest("CUDA graph capture requires a CUDA device")
+        device = wp.get_cuda_device(0)
+        with wp.ScopedDevice(device):
+            builder = newton.ModelBuilder(gravity=(0.0, 0.0, 0.0))
+            SolverMuJoCo.register_custom_attributes(builder)
+            awake = builder.add_link(
+                mass=1.0,
+                inertia=wp.mat33(np.eye(3)),
+                custom_attributes={"mujoco:sleep_policy": SolverMuJoCo.SleepPolicy.NEVER},
+            )
+            awake_joint = builder.add_joint_revolute(parent=-1, child=awake, axis=(0.0, 0.0, 1.0))
+            builder.add_articulation([awake_joint])
+            sleeper = builder.add_link(
+                mass=1.0,
+                inertia=wp.mat33(np.eye(3)),
+                custom_attributes={"mujoco:sleep_policy": SolverMuJoCo.SleepPolicy.INIT},
+            )
+            child = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+            joint = builder.add_joint_revolute(parent=-1, child=sleeper, axis=(0.0, 0.0, 1.0))
+            fixed = builder.add_joint_fixed(
+                parent=sleeper, child=child, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity())
+            )
+            builder.add_articulation([joint, fixed])
+            mocap_body = None
+            mocap_joint = None
+            if with_mocap:
+                mocap_body = builder.add_link(is_kinematic=True)
+                mocap_joint = builder.add_joint_free(child=mocap_body)
+                builder.add_articulation([mocap_joint])
+            model = builder.finalize()
+            solver = SolverMuJoCo(
+                model, enable_sleeping=True, sleep_tolerance=1.0e-3, iterations=2, disable_contacts=True
+            )
+            full_solver = SolverMuJoCo(
+                model, enable_sleeping=True, sleep_tolerance=1.0e-3, iterations=2, disable_contacts=True
+            )
+            full_solver._sleep_fk_joint_treeid = None
+            state = model.state()
+            full_state = model.state()
+            reference = model.state()
+            control = model.control()
+            contacts = newton.CollisionPipeline(model).contacts()
+            kinds = {solver.ObservableKind.BODY_QDD, solver.ObservableKind.BODY_PARENT_F}
+            observables = solver.observables(kinds=kinds)
+            full_observables = full_solver.observables(kinds=kinds)
+            newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+            newton.eval_fk(model, full_state.joint_q, full_state.joint_qd, full_state)
+
+            def compare_full_fk():
+                wp.copy(reference.body_q, state.body_q)
+                wp.copy(reference.body_qd, state.body_qd)
+                newton.eval_fk(model, state.joint_q, state.joint_qd, reference)
+                for name in ("body_q", "body_qd"):
+                    actual = getattr(state, name).numpy()
+                    expected = getattr(reference, name).numpy()
+                    np.testing.assert_array_equal(actual.view(np.uint8), expected.view(np.uint8), err_msg=name)
+                for name in ("joint_q", "joint_qd", "body_q", "body_qd"):
+                    actual = getattr(state, name).numpy()
+                    expected = getattr(full_state, name).numpy()
+                    np.testing.assert_array_equal(actual.view(np.uint8), expected.view(np.uint8), err_msg=name)
+                for name in ("qpos", "qvel"):
+                    actual = getattr(solver.mjw_data, name).numpy()
+                    expected = getattr(full_solver.mjw_data, name).numpy()
+                    np.testing.assert_array_equal(actual.view(np.uint8), expected.view(np.uint8), err_msg=name)
+                for name in ("body_qdd", "body_parent_f"):
+                    actual = getattr(observables, name).numpy()
+                    expected = getattr(full_observables, name).numpy()
+                    np.testing.assert_array_equal(actual.view(np.uint8), expected.view(np.uint8), err_msg=name)
+
+            solver.step(state, state, control, contacts, 0.002, observables=observables)
+            full_solver.step(full_state, full_state, control, contacts, 0.002, observables=full_observables)
+            with wp.ScopedCapture(device=device) as capture:
+                solver.step(state, state, control, contacts, 0.002, observables=observables)
+            with wp.ScopedCapture(device=device) as full_capture:
+                full_solver.step(full_state, full_state, control, contacts, 0.002, observables=full_observables)
+
+            def step_and_compare():
+                wp.capture_launch(capture.graph)
+                wp.capture_launch(full_capture.graph)
+                compare_full_fk()
+
+            for _ in range(3):
+                step_and_compare()
+            np.testing.assert_array_equal(solver.mjw_data.tree_awake.numpy()[0], [1, 0])
+
+            # A sub-threshold pose edit need not wake the tree, but its descendant
+            # still has to receive the changed FK output.
+            q = state.joint_q.numpy()
+            q[1] += 2.0e-7
+            state.joint_q.assign(q)
+            full_state.joint_q.assign(q)
+            step_and_compare()
+            self.assertEqual(int(solver.mjw_data.tree_awake.numpy()[0, 1]), 0)
+
+            # Body outputs are writable too; restore them just as a full FK does.
+            body_q = state.body_q.numpy()
+            body_q[child, 0] += 0.25
+            state.body_q.assign(body_q)
+            full_state.body_q.assign(body_q)
+            step_and_compare()
+
+            if with_mocap:
+                self.assertGreater(solver.mjw_model.nmocap, 0)
+                q = state.joint_q.numpy()
+                q[int(model.joint_q_start.numpy()[mocap_joint])] += 0.3
+                state.joint_q.assign(q)
+                full_state.joint_q.assign(q)
+                before = float(state.body_q.numpy()[mocap_body, 0])
+                step_and_compare()
+                self.assertNotEqual(float(state.body_q.numpy()[mocap_body, 0]), before)
+
+            qd = state.joint_qd.numpy()
+            qd[1] = 0.25
+            state.joint_qd.assign(qd)
+            full_state.joint_qd.assign(qd)
+            step_and_compare()
+            self.assertEqual(int(solver.mjw_data.tree_awake.numpy()[0, 1]), 1)
+
+            qd = state.joint_qd.numpy()
+            qd[1] = 0.0
+            state.joint_qd.assign(qd)
+            full_state.joint_qd.assign(qd)
+            for _ in range(30):
+                step_and_compare()
+                if int(solver.mjw_data.tree_awake.numpy()[0, 1]) == 0:
+                    break
+            self.assertEqual(int(solver.mjw_data.tree_awake.numpy()[0, 1]), 0)
+            solver.reset(state)
+            full_solver.reset(full_state)
+            step_and_compare()
+
+    def test_partial_sleep_fk_matches_full_fk_through_edits_and_wake(self):
+        self._check_partial_sleep_fk(with_mocap=False)
+
+    def test_partial_sleep_fk_matches_full_fk_with_mocap(self):
+        self._check_partial_sleep_fk(with_mocap=True)
+
+    def test_multiworld_inplace_step_syncs_zero_velocity_and_selective_world_wake(self):
+        model = _build_sleep_model(world_count=2)
+        solver = SolverMuJoCo(
+            model, enable_sleeping=True, nvmax=1, sleep_tolerance=1.0e-3, iterations=2, disable_contacts=True
+        )
+        state = model.state()
+        control = model.control()
+        contacts = newton.CollisionPipeline(model).contacts()
+        qd = state.joint_qd.numpy()
+        qd[:] = 5.0e-4
+        state.joint_qd.assign(qd)
+        newton.eval_fk(model, state.joint_q, state.joint_qd, state)
+
+        for _ in range(20):
+            solver.step(state, state, control, contacts, 0.002)
+            if np.all(solver.mjw_data.ntree_awake.numpy() == 0):
+                break
+
+        np.testing.assert_array_equal(solver.mjw_data.ntree_awake.numpy(), [0, 0])
+        np.testing.assert_array_equal(state.joint_qd.numpy(), 0.0)
+        np.testing.assert_array_equal(state.body_qd.numpy(), 0.0)
+
+        # While all worlds stay asleep, inplace steps keep sleeping and skip sync cleanly.
+        for _ in range(10):
+            solver.step(state, state, control, contacts, 0.002)
+            np.testing.assert_array_equal(solver.mjw_data.ntree_awake.numpy(), [0, 0])
+
+        # Resetting only world 1 clears the single-world sync skip flag and resets world 1's state.
+        mask = wp.array([False, True, False], dtype=wp.bool, device=model.device)
+        qpos = solver.mjw_data.qpos.numpy()
+        qpos[1, 0] = 0.4
+        solver.mjw_data.qpos.assign(qpos)
+        solver.reset(state, world_mask=mask, flags=ModelFlags.NONE)
+        self.assertEqual(int(solver._sleep_already_synced_asleep.numpy()[0]), 0)
+
+        # Waking only world 1 via joint_qd wakes world 1 while world 0 stays asleep and syncs body state.
+        qd = state.joint_qd.numpy()
+        qd[1] = 0.25
+        state.joint_qd.assign(qd)
+        solver.step(state, state, control, contacts, 0.002)
+        np.testing.assert_array_equal(solver.mjw_data.ntree_awake.numpy(), [0, 1])
+        self.assertGreater(abs(float(state.joint_q.numpy()[1])), 0.0)
 
 
 if __name__ == "__main__":

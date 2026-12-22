@@ -1983,6 +1983,46 @@ class TestSensorCamera(unittest.TestCase):
                 self.assertLess(float(d.max()), 4.4)
                 self.assertAlmostEqual(float(d[res // 2, res // 2]), 4.0, delta=0.05)
 
+    def test_heightfield_uses_authored_texture_and_uv_transform(self) -> None:
+        """A physical heightfield renders its own texture, including the authored UV transform."""
+        texture = np.zeros((8, 16, 4), dtype=np.uint8)
+        texture[..., 3] = 255
+        texture[:, :8, 0] = 255
+        texture[:, 8:, 1] = 255
+        material = newton.Mesh(
+            np.array([[-1, -1, 0], [1, -1, 0], [1, 1, 0]], dtype=np.float32),
+            np.array([0, 1, 2], dtype=np.int32),
+            texture=texture,
+            compute_inertia=False,
+        )
+        n = 3
+        uv = np.array([(x, y) for x in np.linspace(0.0, 1.0, n) for y in np.linspace(0.0, 1.0, n)])
+        above = np.array([[0.0, 0.0, 1.8, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32)
+
+        def render(offset: float) -> np.ndarray:
+            heightfield = newton.Heightfield(np.zeros((n, n)), n, n)
+            material.texture_transform = ((1.0, 0.0, offset), (0.0, 1.0, 0.0))
+            heightfield.set_visual_material(material, np.vstack((uv, uv)))
+            builder = newton.ModelBuilder(up_axis=newton.Axis.Z)
+            shape = builder.add_shape_heightfield(heightfield=heightfield, color=(1.0, 1.0, 1.0))
+            model = builder.finalize(device="cpu")
+            camera = SensorCamera(model, default_render_config=SensorCamera.RenderConfig(enable_textures=True))
+            albedo = camera.allocate_image_albedo(1, 16, 16)
+            ids = camera.allocate_image_shape_index(1, 16, 16)
+            camera.update(
+                model.state(),
+                wp.array(above, dtype=wp.transformf, device="cpu"),
+                self._rays(16, 16, math.radians(60.0)),
+                albedo_image=albedo,
+                shape_index_image=ids,
+            )
+            self.assertEqual(int(ids.numpy()[0, 8, 4]), shape)
+            packed = int(albedo.numpy()[0, 8, 4])
+            return np.array([packed & 0xFF, (packed >> 8) & 0xFF, (packed >> 16) & 0xFF])
+
+        np.testing.assert_allclose(render(0.0), (255, 0, 0), atol=2)
+        np.testing.assert_allclose(render(0.5), (0, 255, 0), atol=2)
+
     def test_multiworld_particles_render_consistently(self) -> None:
         """Verify particle depth is identical across translated worlds.
 

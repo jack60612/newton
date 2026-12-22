@@ -76,6 +76,61 @@ the joint with the rigid body as ``physics:body1`` to avoid this. A swapped sphe
 inverse of the authored joint rotation. This does not change its motion, because
 Newton imports no limits or drives for spherical joints.
 
+MuJoCo body equality frames
+---------------------------
+
+CONNECT and WELD constraints with world, standalone zero-mass, or standalone
+world-fixed endpoints remain native equalities even when conversion is enabled.
+World-fixed hardware remains static regardless of collider-derived mass.
+CONNECT constraints with independently authored second anchors also remain native,
+because a loop joint would force those anchors together.
+
+Static transformable endpoints and sites without rigid-body ancestors resolve
+to world using their composed affine transform and the incoming import transform.
+Missing, non-transformable, and filtered rigid-body targets remain unresolved.
+WELD frame rotations use USD's scale/shear removal; translations retain affine
+scale. Static sites are imported when ``load_sites`` is enabled, independently
+of visual-loading flags. Multiple world-facing articulation branches retain
+their import placement; mobility overrides apply only to the first root.
+Excluded and equality joints do not take ownership of another articulation's
+bodies. Deferred descendants retain their articulation-root rebasing, and
+standalone body reference poses are preserved when computing CONNECT anchors.
+Site anchors are expressed in the imported rigid-body frame using double-precision
+USD positions. Subtree imports resolve scene angle units from the first
+non-ignored stage scene, including instance proxies.
+
+Per-axis joint armature
+----------------------
+
+The Newton resolver accepts optional custom float attributes
+``newton:transX:armature``, ``newton:transY:armature``,
+``newton:transZ:armature``, ``newton:rotX:armature``,
+``newton:rotY:armature``, and ``newton:rotZ:armature``.
+On a D6 joint prim, each attribute overrides the resolved scalar joint
+armature for that axis; unauthored axes retain the scalar fallback.
+Only unlocked axes contribute model DOFs.
+
+On a rigid-body prim, these attributes configure its imported FREE base
+joint, when one exists. Unauthored axes retain the FREE joint's zero
+armature. Body-level scalar ``newton:armature`` remains ignored, and no
+armature attribute changes body mass or inertia. Author these values before
+calling :meth:`newton.ModelBuilder.add_usd`; no model-property notification
+is needed after import.
+
+Values use native SI units: kg for translation and kg m² for rotation,
+without degree conversion. Model storage is linear XYZ followed by angular
+XYZ, with independent values in :attr:`newton.Model.joint_armature`.
+For example, a floating rigid body with angular rotors only can author:
+
+.. code-block:: usda
+
+   custom float newton:transX:armature = 0
+   custom float newton:transY:armature = 0
+   custom float newton:transZ:armature = 0
+   custom float newton:rotX:armature = 0.001
+   custom float newton:rotY:armature = 0.002
+   custom float newton:rotZ:armature = 0.004
+
 Particle Simulation Geometry
 ----------------------------
 

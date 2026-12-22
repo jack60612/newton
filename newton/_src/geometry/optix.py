@@ -17,6 +17,7 @@ import warp as wp
 import warp_optix as wo
 
 from . import raycast
+from .ray_opacity import RayOpacityView, accepts_hit, material_index
 from .types import GeoType
 
 if TYPE_CHECKING:
@@ -189,7 +190,7 @@ def compute_optix_shape_instances(
             wp.where(
                 kind == GeoType.BOX,
                 wp.static(int(wo.InstanceFlags.DISABLE_ANYHIT | wo.InstanceFlags.DISABLE_TRIANGLE_FACE_CULLING)),
-                wp.static(int(wo.InstanceFlags.DISABLE_ANYHIT)),
+                wp.where(kind == GeoType.MESH, 0, wp.static(int(wo.InstanceFlags.DISABLE_ANYHIT))),
             )
         ),
     )
@@ -222,7 +223,12 @@ def build_shape_geometry(
     used_meshes = set(sources[shapes[shape_types[shapes] == GeoType.MESH]].tolist())
     for mesh in [*model._mesh_keep_alive, *model.heightfield_meshes]:
         if mesh.id in used_meshes and mesh.id not in mesh_ids:
-            geometry.append(wo.Accel([wo.triangles(mesh.points, mesh.indices)], compact=True))
+            geometry.append(
+                wo.Accel(
+                    [wo.triangles(mesh.points, mesh.indices, flags=wo.GeometryFlags.REQUIRE_SINGLE_ANYHIT_CALL)],
+                    compact=True,
+                )
+            )
             mesh_ids[mesh.id] = geometry[-1].id
     # Boxes are traced as hardware triangles: the unit cube, wound outward.
     corners = wp.array(
@@ -265,7 +271,13 @@ def compute_optix_shape_instances_launch(model: Model, shapes: OptixShapes) -> N
     )
 
 
-def create_pipeline(shapes: OptixShapes, kernel: wp.Kernel, *, enable_backface_culling: bool = False) -> wo.Pipeline:
+def create_pipeline(
+    shapes: OptixShapes,
+    kernel: wp.Kernel,
+    *,
+    enable_backface_culling: bool = False,
+    alpha_cutouts: bool = False,
+) -> wo.Pipeline:
     """Compile ``kernel`` as the ray generation program of a pipeline over ``shapes``."""
 
     @wp.kernel(module="unique", enable_backward=False)
@@ -289,10 +301,53 @@ def create_pipeline(shapes: OptixShapes, kernel: wp.Kernel, *, enable_backface_c
         if distance >= wp.optix_get_ray_tmin():
             wp.optix_report_intersection(distance, wp.uint32(0), wp.uint32(0), wp.uint32(0))
 
+    @wp.kernel(module="unique", enable_backward=False)
+    def filter_triangle(
+        shape_types: wp.array[wp.int32],
+        shape_source_ptr: wp.array[wp.handle],
+        opacity: RayOpacityView,
+    ):
+        si = int(wp.optix_get_instance_id())
+        mode = wp.optix_get_payload(1)
+        rejected = False
+        cutout = False
+        if shape_types[si] == GeoType.MESH:
+            material_id = material_index(si, opacity.shapes, opacity.variants, opacity.shape_variant)
+            if material_id >= 0:
+                cutout = True
+                uv = wp.optix_get_triangle_barycentrics()
+                rejected = not accepts_hit(
+                    opacity.materials[material_id],
+                    opacity.shape_opacity[si],
+                    shape_source_ptr[si],
+                    int(wp.optix_get_primitive_index()),
+                    1.0 - uv[0] - uv[1],
+                    uv[0],
+                )
+            if wp.static(enable_backface_culling):
+                if (mode & wp.uint32(1)) == wp.uint32(0):
+                    cull = True
+                    if cutout:
+                        cull = opacity.materials[material_id].double_sided == 0
+                    if cull and wp.optix_get_hit_kind() == wp.uint32(wp.static(int(wo.HitKind.TRIANGLE_BACK_FACE))):
+                        rejected = True
+        if rejected:
+            if cutout and (mode & wp.uint32(2)) != wp.uint32(0):
+                wp.optix_set_payload(0, wp.optix_get_payload(0) + wp.uint32(1))
+            wp.optix_ignore_intersection()
+        elif (mode & wp.uint32(2)) != wp.uint32(0):
+            wp.optix_ignore_intersection()
+
     return wo.Pipeline(
         kernel,
         device=shapes.shape_types.device,
-        sbt=wo.SbtLayout(hit_groups={"triangles": wo.HitGroup(), "primitives": wo.HitGroup(intersection=intersect)}),
+        sbt=wo.SbtLayout(
+            hit_groups={
+                "triangles": wo.HitGroup(any_hit=filter_triangle if alpha_cutouts else None),
+                "primitives": wo.HitGroup(intersection=intersect),
+            }
+        ),
+        payload_words=2 if alpha_cutouts else 0,
         max_registers=_MAX_REGISTERS,
         module_options={"fast_math": kernel.module.options["fast_math"]},
         graph_flags=wo.TraversableGraphFlags.ALLOW_SINGLE_LEVEL_INSTANCING,
@@ -308,6 +363,7 @@ def intersect_rays(
     enable_global_world: bool,
     out_dist: wp.array[float] | None,
     out_shape_id: wp.array[wp.int32] | None,
+    out_face_id: wp.array[wp.int32] | None,
     out_normal: wp.array[wp.vec3] | None,
     fast_math: bool,
 ) -> None:
@@ -321,7 +377,14 @@ def intersect_rays(
         )
     if model.device.stream.is_capturing:
         raise RuntimeError("The OptiX backend does not support CUDA graph capture")
-    key = (enable_global_world, out_dist is not None, out_shape_id is not None, out_normal is not None, fast_math)
+    key = (
+        enable_global_world,
+        out_dist is not None,
+        out_shape_id is not None,
+        out_face_id is not None,
+        out_normal is not None,
+        fast_math,
+    )
     if key not in shapes.pipelines:
         shapes.pipelines[key] = _create_ray_pipeline(shapes, *key)
     wo.launch(
@@ -332,13 +395,14 @@ def intersect_rays(
             shapes.world_planes,
             shapes.shape_world_transforms,
             shapes.shape_types,
+            model.shape_type,
             model.shape_scale,
             model.shape_source_ptr,
             ray_origins,
             ray_directions,
             ray_worlds,
         ],
-        outputs=[out_dist, out_shape_id, out_normal],
+        outputs=[out_dist, out_shape_id, out_face_id, out_normal],
     )
 
 
@@ -347,6 +411,7 @@ def _create_ray_pipeline(
     enable_global_world: bool,
     write_dist: bool,
     write_shape_id: bool,
+    write_face_id: bool,
     write_normal: bool,
     fast_math: bool,
 ) -> wo.Pipeline:
@@ -382,6 +447,7 @@ def _create_ray_pipeline(
         world_planes: wp.array2d[wp.int32],
         shape_transforms: wp.array[wp.transform],
         shape_types: wp.array[wp.int32],
+        source_shape_types: wp.array[wp.int32],
         shape_sizes: wp.array[wp.vec3],
         shape_source_ptr: wp.array[wp.handle],
         ray_origins: wp.array[wp.vec3],
@@ -389,6 +455,7 @@ def _create_ray_pipeline(
         ray_worlds: wp.array[wp.int32],
         out_dist: wp.array[float],
         out_shape_id: wp.array[wp.int32],
+        out_face_id: wp.array[wp.int32],
         out_normal: wp.array[wp.vec3],
     ):
         tid = wp.tid()
@@ -396,6 +463,8 @@ def _create_ray_pipeline(
         direction = ray_directions[tid]
         distance = float(wp.static(raycast.MAXVAL))
         shape = int(-1)
+        if wp.static(write_face_id):
+            face = int(-1)
         normal = wp.vec3(0.0)
         # Planes first: a nearer hit shortens the traversals.
         if wp.static(enable_global_world) or ray_worlds[tid] < 0:
@@ -436,6 +505,12 @@ def _create_ray_pipeline(
                 if query.result and query.t < distance:
                     shape = int(query.instance_id)
                     distance = query.t
+                    if wp.static(write_face_id):
+                        kind = source_shape_types[shape]
+                        if kind == GeoType.MESH or kind == GeoType.CONVEX_MESH:
+                            face = int(query.primitive_index)
+                        else:
+                            face = -1
                     if wp.static(write_normal):
                         if shape_types[shape] == GeoType.MESH:
                             local_normal = raycast.safe_div_vec3(
@@ -456,6 +531,8 @@ def _create_ray_pipeline(
             out_dist[tid] = wp.where(shape < 0, -1.0, distance)
         if wp.static(write_shape_id):
             out_shape_id[tid] = shape
+        if wp.static(write_face_id):
+            out_face_id[tid] = face
         if wp.static(write_normal):
             out_normal[tid] = normal
 

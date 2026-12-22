@@ -114,6 +114,40 @@ Downstream callers must account for the following boundaries:
   determinism options or compiling conflicting solver configurations.
 
 
+Constraint and contact storage
+------------------------------
+
+With ``njmax=None`` and ``nconmax=None``, the MuJoCo-Warp backend allocates
+storage once, before generated-kernel preparation and graph capture, from the
+finalized rigid scene. Constraint rows include inactive equalities, joint and
+tendon limits, friction loss, and all eligible native collision pairs' maximum
+manifolds. Contact dimensions respect explicit pairs and geom priorities;
+elliptic and pyramidal cones have different row counts. Native collision
+filtering, including exclusions and sensor-only pairs, determines eligibility.
+Broadphase candidates also use buffers capped by ``nconmax``, so the allocation
+is at least the candidate-pair count even when some pairs have no narrowphase
+dispatch (for example, plane-heightfield). These no-op pairs add no constraint
+rows. The allocation is per world; the shared contact buffer holds
+``nconmax * nworld`` points.
+
+This is a worst-case topology bound, not a prediction of simultaneous contacts.
+It can be expensive for dense collision graphs. Explicit integer capacities
+remain available for workloads with tighter known bounds, and are preserved
+unless smaller than the initial native state requires (which emits a warning).
+With Newton-generated contacts, the contact allocation instead follows
+Newton's collision budget, while structural rows still include future limits
+and equalities. The automatic policy does not resize during stepping.
+
+The bound assumes unchanged topology, collision eligibility, contact dimensions,
+collision algorithm flags, and positive-friction/limited status. Reconstruct the
+solver or provide appropriate explicit budgets if changing these can increase
+storage needs. Flex models are outside the rigid topology estimator's scope.
+For compatibility with pinned MuJoCo-Warp, one extra row protects exactly-fitting
+CONNECT/WELD blocks, and a scene with no physical rows still allocates one row.
+Sparse Jacobian storage continues to use the native estimator and Newton's
+existing joint-limit correction.
+
+
 Joint types
 -----------
 
@@ -863,7 +897,8 @@ array; slot layout depends on the constraint type.
      - Notes
    * - :attr:`~newton.solvers.SolverMuJoCo.EqType.CONNECT`
      - ``mjEQ_CONNECT``
-     - Anchor forwarded in ``data[0:3]``.
+     - Body-local anchors forwarded in ``data[0:3]`` and ``data[3:6]``.
+       The second anchor defaults to the first anchor's reference-pose position.
    * - :attr:`~newton.solvers.SolverMuJoCo.EqType.WELD`
      - ``mjEQ_WELD``
      - Anchor forwarded in ``data[0:3]``, relative pose in ``data[3:10]``,
@@ -898,6 +933,12 @@ then read or update finalized fields via
    from newton.solvers import mujoco
 
    mujoco.add_equality_connect(builder, body1, body2, anchor=(0.0, 0.0, 0.0))
+
+To specify an independent anchor in the second body's frame, pass
+``anchor2=(x, y, z)``. An omitted ``anchor2`` retains the coincident-anchor
+behavior. MJCF site-based connections and USD connections with an authored
+second pose preserve both endpoints. These anchors may differ at the reference
+pose, giving a soft equality a nonzero initial constraint force.
 
 The helpers write rows in the MuJoCo
 :ref:`custom-attribute namespace <mujoco-custom-attributes>`. The equivalent
@@ -1267,9 +1308,25 @@ The groups take one bit per positive group with more than one shape, or
 ``ceil(log2(n))`` bits for ``n`` negative groups if that is more, because the
 negative groups reuse the bits of the positive groups. One more bit is shared
 by all single-shape positive groups if there is a negative group. If they need
-more than 32 bits, leave no bit for flexes, or an excluded pair between two
-bodies is not covered by an exclude, the solver uses the established legacy
-graph-color approximation, which may allow extra contacts.
+more than 32 bits, leave no bit for flexes, or an excluded pair is not covered
+by a body exclude, this group-only representation is insufficient.
+
+For homogeneous geometry with an effective explicit filter between a
+world-owned shape and a body shape, the solver then represents filtered world
+shapes with fixed MuJoCo bodies. It uses body excludes for the filters and
+explicit contact pairs to restore other allowed shape pairs hidden by those
+excludes. If group masks do not fit or would consume the bit needed by flexes,
+body excludes also carry the group restrictions. Generated pairs use the same
+material-mixing rules as ordinary contacts and update when shape properties
+change; authored contact pairs retain their overrides. MuJoCo's usual
+suppression of contacts between immovable weld groups still applies.
+
+Without an effective world-shape filter, the solver instead uses the
+established legacy graph-color approximation when group-only masks are
+insufficient; that approximation may allow extra contacts. Heterogeneous
+per-world geometry uses shared slot masks rather than this world-shape
+fallback. It requires matching groups and filters across worlds and raises if
+the shared collision graph cannot be encoded exactly.
 
 .. _mujoco-margin-gap-mapping:
 
@@ -1451,8 +1508,34 @@ from :github:`newton/_src/solvers/mujoco/kernels.py` — see
 `Code pointers`_ for the full anchor list.
 
 
+Captured numeric-property releases
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Call :meth:`~newton.solvers.SolverMuJoCo.prepare_model_constants_refresh` before
+capture and before retaining derived-buffer views. After changing both Newton
+source properties and live MuJoCo Warp numeric properties, call the returned
+workspace before integration with a borrowed device boolean mask of shape
+``(nworld,)``. It recomputes selected worlds' qpos0-dependent constants, limit
+gains and CONNECT anchors, invalidates the contact cache, and wakes those worlds.
+Unselected worlds retain their derived values. CUDA capture skips an empty mask
+with a device conditional.
+
+This fixed-layout interface supports numeric release of armature, damping,
+passive stiffness, equality enable, tendon stiffness/damping and actuator
+gain/bias. Topology, reference poses, body flags, limits, transmissions and
+solref configuration must remain fixed; use ordinary model notification for
+those changes. The workspace is not reentrant and must be recreated if model
+buffers or topology change. It requires MuJoCo Warp's reusable ``Const0Workspace``
+and world-masked grouped ``set_const``.
+
+
 Solver options
 --------------
+
+``skip_unconstrained_trees=True`` opts the MuJoCo Warp CG solver into
+skipping kinematic trees without constraint rows while preserving their smooth
+accelerations. It defaults to false and requires a MuJoCo Warp build providing
+the corresponding option. Compact sleeping solves are not supported.
 
 MuJoCo solver parameters follow a three-level resolution priority:
 

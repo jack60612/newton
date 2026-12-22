@@ -21,7 +21,7 @@ from ..core.types import Axis, override
 from ..utils.render import copy_rgb_frame_uint8
 from .camera import Camera
 from .gl.frame_cache import FrameCache
-from .gl.opengl import LinesGL, MeshGL, MeshInstancerGL, RendererGL
+from .gl.opengl import LinesGL, MeshGL, MeshInstancerGL, RendererGL, _TextureCache
 from .gui.viewer_gui import ViewerGui
 from .image_logger import ImageLogger
 from .picking import Picking
@@ -217,6 +217,7 @@ class ViewerGL(ViewerBase):
     picking, and interactive model/state/contact inspection (see
     :ref:`viewer-inspection`). Pass ``legacy_gui=True`` for the minimal
     sidebar and overlay layout.
+    Interactive picking uses physics collision geometry, not visual alpha cutouts.
 
     Key Features:
         - Real-time 3D rendering with **Visual**, **Collision**, **X-ray**, and
@@ -362,6 +363,7 @@ class ViewerGL(ViewerBase):
         """
 
         self.renderer = RendererGL(vsync=vsync, screen_width=width, screen_height=height, headless=headless)
+        self._texture_cache = _TextureCache()
         try:
             self._setup_viewer(headless, paused, num_frames, legacy_gui=legacy_gui, capture_logs=capture_logs)
         except BaseException:
@@ -1071,6 +1073,42 @@ class ViewerGL(ViewerBase):
             self.camera.yaw = (yaw + 180.0) % 360.0 - 180.0
         self.camera.sync_pivot_to_view()
 
+    def _apply_mesh_render_material(self, name: str, source: nt.Mesh) -> None:
+        """Apply authored mesh sidedness and cutout data to the GL prototype."""
+        mesh = self.objects[self._qualify(name)]
+        if source.opacity_threshold and source.opacity_texture is not None and source._uvs is None:
+            raise ValueError("An opacity texture requires mesh UVs")
+        mesh.set_cutout(source.opacity_threshold, source.opacity_texture)
+        mesh.opacity = 1.0 if source.opacity is None else float(source.opacity)
+        mesh.backface_culling = not source.double_sided
+
+    @override
+    def _populate_shapes(self):
+        with self._texture_cache.batch():
+            super()._populate_shapes()
+
+    @override
+    def log_geo(
+        self,
+        name: str,
+        geo_type: int,
+        geo_scale: tuple[float, ...],
+        geo_thickness: float,
+        geo_is_solid: bool,
+        geo_src: nt.Mesh | nt.Heightfield | None = None,
+        hidden: bool = False,
+    ):
+        super().log_geo(name, geo_type, geo_scale, geo_thickness, geo_is_solid, geo_src, hidden)
+        if geo_type in (nt.GeoType.MESH, nt.GeoType.CONVEX_MESH) and isinstance(geo_src, nt.Mesh):
+            self._apply_mesh_render_material(name, geo_src)
+
+    @override
+    def _log_mesh_winding_flipped(
+        self, name: str, src: nt.Mesh, thickness: float, is_solid: bool, hidden: bool
+    ) -> None:
+        super()._log_mesh_winding_flipped(name, src, thickness, is_solid, hidden)
+        self._apply_mesh_render_material(name, src)
+
     @override
     def log_mesh(
         self,
@@ -1124,6 +1162,9 @@ class ViewerGL(ViewerBase):
             dynamic,
             opacity,
         )
+        mesh = self.objects[self._qualify(name)]
+        if mesh.opacity_threshold > 0.0:
+            mesh.set_cutout(None, None)
 
     @override
     def _log_deformable_visual_mesh(self, name, points, indices, *, hidden=False, **kwargs):
@@ -1198,6 +1239,7 @@ class ViewerGL(ViewerBase):
                 backface_culling=backface_culling,
                 dynamic=dynamic,
                 enable_cuda_interop=self._cuda_interop_enabled(cuda_interop_category),
+                texture_cache=self._texture_cache,
             )
             if existing is not None:
                 replacement.color = existing.color
@@ -2207,9 +2249,15 @@ class ViewerGL(ViewerBase):
                     and count > 0
                 )
                 colors = shapes.colors if self.model_changed or shapes.colors_changed else None
+                prototype = self.objects.get(shapes.mesh)
+                scalar_cutout = (
+                    isinstance(prototype, MeshGL)
+                    and prototype.opacity_threshold > 0.0
+                    and prototype.opacity_texture_id is None
+                )
                 opacities = (
                     shapes.opacities
-                    if shapes.transparent and (self.model_changed or shapes.opacities_changed)
+                    if (shapes.transparent or scalar_cutout) and (self.model_changed or shapes.opacities_changed)
                     else None
                 )
                 materials = shapes.materials if self.model_changed else None

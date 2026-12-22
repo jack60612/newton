@@ -136,6 +136,22 @@ class TestMuJoCoHeightfieldBase(unittest.TestCase):
                 solver = SolverMuJoCo(builder.finalize(device="cpu"), use_mujoco_cpu=True)
                 self.assertAlmostEqual(solver.mj_model.hfield_size[0, 3], 1.0e-4, delta=1.0e-10)
 
+    def test_native_small_height_range_is_not_amplified(self):
+        """Nonzero terrain variations smaller than the flat-field fallback retain their height."""
+        raw = np.array([[0.0, 1.0e-5], [0.5e-5, 0.75e-5]], dtype=np.float32)
+        field = newton.Heightfield(raw, 2, 2)
+        builder = newton.ModelBuilder()
+        builder.add_shape_heightfield(heightfield=field, scale=(1.0, 1.0, 2.0))
+        body = builder.add_link()
+        joint = builder.add_joint_free(body)
+        builder.add_articulation([joint])
+        builder.add_shape_sphere(body, radius=0.1)
+        solver = SolverMuJoCo(builder.finalize(device="cpu"), use_mujoco_cpu=True)
+        mjm = solver.mj_model
+        ground = int(np.flatnonzero(mjm.geom_type == int(mujoco.mjtGeom.mjGEOM_HFIELD))[0])
+        actual = mjm.geom_pos[ground, 2] + mjm.hfield_data.reshape(2, 2) * mjm.hfield_size[0, 2]
+        np.testing.assert_allclose(actual, 2.0 * raw, rtol=1.0e-6, atol=1.0e-10)
+
     @unittest.skipUnless(wp.is_cuda_available(), "MuJoCo Warp heightfield check requires CUDA")
     def test_gpu_cloned_worlds_preserve_base_and_bounds(self):
         """Preserve the authored collision base and bounds in the GPU model."""

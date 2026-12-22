@@ -110,7 +110,11 @@ def _mesh_texture_uvs(mesh: newton.Mesh) -> np.ndarray | None:
     """Return authored UVs with the mesh's affine texture transform applied."""
     uvs = mesh._uvs
     texture_transform = mesh.texture_transform
-    if uvs is None or mesh.texture is None or texture_transform == ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0)):
+    if (
+        uvs is None
+        or (mesh.texture is None and mesh.opacity_texture is None)
+        or texture_transform == ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+    ):
         return uvs
     transform = np.asarray(texture_transform, dtype=uvs.dtype)
     return uvs @ transform[:, :2].T + transform[:, 2]
@@ -2253,7 +2257,12 @@ class ViewerBase(ABC):
             )
             points = wp.array(mesh.vertices, dtype=wp.vec3, device=self.device)
             indices = wp.array(mesh.indices, dtype=wp.int32, device=self.device)
-            self.log_mesh(name, points, indices, hidden=hidden)
+            uvs = None
+            if geo_src.visual_uvs is not None:
+                transform = np.asarray(geo_src.visual_texture_transform, dtype=np.float32)
+                coords = np.asarray(geo_src.visual_uvs, dtype=np.float32) @ transform[:, :2].T + transform[:, 2]
+                uvs = wp.array(coords, dtype=wp.vec2, device=self.device)
+            self.log_mesh(name, points, indices, uvs=uvs, hidden=hidden, texture=geo_src.visual_texture)
             return
 
         # GEO_MESH handled by provided source geometry

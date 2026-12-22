@@ -43,6 +43,12 @@ def _import_contact_force_fn():
     return contact_force_fn
 
 
+def _import_contact_material_fn():
+    from mujoco_warp._src.collision_core import contact_material_params
+
+    return contact_material_params
+
+
 # Custom vector types
 vec10 = wp.types.vector(length=10, dtype=wp.float32)
 vec12 = wp.types.vector(length=12, dtype=wp.float32)
@@ -1951,6 +1957,9 @@ def update_connect_constraint_anchors_kernel(
     mjc_eq_to_newton_eq: wp.array2d[wp.int32],
     mjc_eq_to_newton_jnt: wp.array2d[wp.int32],
     eq_constraint_type: wp.array[wp.int32],
+    eq_constraint_anchor: wp.array[wp.vec3],
+    eq_constraint_anchor2: wp.array[wp.vec3],
+    eq_constraint_has_anchor2: wp.array[wp.int32],
     jnt_connect_hinge_side: wp.array2d[wp.int32],
     joint_X_p: wp.array[wp.transform],
     joint_axis: wp.array[wp.vec3],
@@ -1993,6 +2002,8 @@ def update_connect_constraint_anchors_kernel(
             anchor = hinge_connect_anchor(anchor, side, axis)
 
     anchor2 = wp.transform_point(connect_X_rel[world, mjc_eq], anchor)
+    if newton_eq >= 0 and eq_constraint_has_anchor2[newton_eq] != 0:
+        anchor2 = eq_constraint_anchor2[newton_eq]
 
     data[0] = anchor[0]
     data[1] = anchor[1]
@@ -2802,9 +2813,7 @@ def update_solver_options_kernel(
         # else: skip update, keep existing MuJoCo default value
 
     if newton_tolerance:
-        # MuJoCo Warp clamps tolerance to 1e-6 for float32 precision
-        # See mujoco_warp/_src/io.py: opt.tolerance = max(opt.tolerance, 1e-6)
-        opt_tolerance[worldid] = wp.max(newton_tolerance[worldid], 1.0e-6)
+        opt_tolerance[worldid] = newton_tolerance[worldid]
 
     if newton_ls_tolerance:
         opt_ls_tolerance[worldid] = newton_ls_tolerance[worldid]
@@ -4385,6 +4394,66 @@ def update_pair_properties_kernel(
         pair_friction_out[world, mjc_pair] = pair_friction_in[newton_pair]
 
 
+def create_update_derived_pair_properties_kernel():
+    """Create the refresh kernel without importing MuJoCo-Warp at module load."""
+
+    @wp.kernel(module="unique")
+    def update_derived_pair_properties_kernel(
+        generated_pairs: wp.array[int],
+        pair_geom1: wp.array[int],
+        pair_geom2: wp.array[int],
+        geom_condim: wp.array[int],
+        geom_priority: wp.array[int],
+        geom_solref: wp.array2d[wp.vec2],
+        geom_solimp: wp.array2d[vec5],
+        geom_friction: wp.array2d[wp.vec3],
+        geom_adhesion: wp.array2d[float],
+        geom_margin: wp.array2d[float],
+        geom_gap: wp.array2d[float],
+        pair_dim: wp.array[int],
+        pair_solref: wp.array2d[wp.vec2],
+        pair_solreffriction: wp.array2d[wp.vec2],
+        pair_solimp: wp.array2d[vec5],
+        pair_adhesion: wp.array2d[float],
+        pair_friction: wp.array2d[vec5],
+        pair_margin: wp.array2d[float],
+        pair_gap: wp.array2d[float],
+    ):
+        world, index = wp.tid()
+        pair = generated_pairs[index]
+        geoms = wp.vec2i(pair_geom1[pair], pair_geom2[pair])
+        _dim, friction, solref, solreffriction, solimp, adhesion = wp.static(_import_contact_material_fn())(
+            geom_condim,
+            geom_priority,
+            geom_solref,
+            geom_solimp,
+            geom_friction,
+            geom_adhesion,
+            pair_dim,
+            pair_solref,
+            pair_solreffriction,
+            pair_solimp,
+            pair_adhesion,
+            pair_friction,
+            geoms,
+            -1,
+            world,
+        )
+        pair_solref[world, pair] = solref
+        pair_solreffriction[world, pair] = solreffriction
+        pair_solimp[world, pair] = solimp
+        pair_adhesion[world, pair] = adhesion
+        pair_friction[world, pair] = friction
+        pair_margin[world, pair] = (
+            geom_margin[world % geom_margin.shape[0], geoms[0]] + geom_margin[world % geom_margin.shape[0], geoms[1]]
+        )
+        pair_gap[world, pair] = (
+            geom_gap[world % geom_gap.shape[0], geoms[0]] + geom_gap[world % geom_gap.shape[0], geoms[1]]
+        )
+
+    return update_derived_pair_properties_kernel
+
+
 @wp.kernel(enable_backward=False)
 def reset_world_buffers_kernel(
     world_mask: wp.array[wp.bool],
@@ -4395,6 +4464,7 @@ def reset_world_buffers_kernel(
     xfrc_applied: wp.array2d[wp.spatial_vector],
     held_target_q: wp.array2d[wp.float32],
     held_target_qd: wp.array2d[wp.float32],
+    overflow: wp.array[wp.int32],
 ):
     """Zero the persistent MuJoCo buffers for the worlds selected by ``world_mask``.
 
@@ -4419,6 +4489,8 @@ def reset_world_buffers_kernel(
         act[worldid, i] = 0.0
     if i < xfrc_applied.shape[1]:
         xfrc_applied[worldid, i] = wp.spatial_vector(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    if i == 0 and overflow:
+        overflow[worldid] = 0
 
 
 @wp.kernel(enable_backward=False)
@@ -4538,11 +4610,184 @@ def copy_qpos_and_detect_tree_change_kernel(
     if world_mask and not world_mask[worldid]:
         return
     value = qpos_new[worldid, i]
-    if wp.abs(value - qpos[worldid, i]) > tolerance:
+    current = qpos[worldid, i]
+    if wp.abs(value - current) > tolerance * wp.max(1.0, wp.abs(current)):
         treeid = qpos_treeid[i]
         if treeid >= 0:
             wp.atomic_max(tree_changed, worldid, treeid, 1)
     qpos[worldid, i] = value
+
+
+@wp.kernel(enable_backward=False)
+def copy_qvel_and_detect_tree_change_kernel(
+    qvel_new: wp.array2d[wp.float32],
+    world_mask: wp.array[wp.bool],
+    tolerance: float,
+    qvel_treeid: wp.array[wp.int32],
+    tree_asleep: wp.array2d[wp.int32],
+    qvel: wp.array2d[wp.float32],
+    tree_changed: wp.array2d[wp.int32],
+):
+    """Copy converted velocities, keeping asleep DOFs at zero unless externally edited."""
+    worldid, i = wp.tid()
+    if world_mask and not world_mask[worldid]:
+        return
+    value = qvel_new[worldid, i]
+    treeid = qvel_treeid[i]
+    if treeid < 0 or tree_asleep[worldid, treeid] < 0:
+        qvel[worldid, i] = value
+        return
+    current = qvel[worldid, i]
+    if wp.abs(value - current) > tolerance * wp.max(1.0, wp.abs(current)):
+        wp.atomic_max(tree_changed, worldid, treeid, 1)
+        qvel[worldid, i] = value
+
+
+@wp.func
+def _sleep_fk_body_changed(
+    body: int,
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    previous_q: wp.array[wp.transform],
+    previous_qd: wp.array[wp.spatial_vector],
+) -> bool:
+    if body < 0:
+        return False
+    position = wp.transform_get_translation(body_q[body])
+    previous_position = wp.transform_get_translation(previous_q[body])
+    rotation = wp.transform_get_rotation(body_q[body])
+    previous_rotation = wp.transform_get_rotation(previous_q[body])
+    for k in range(3):
+        if wp.cast(position[k], wp.int32) != wp.cast(previous_position[k], wp.int32):
+            return True
+    for k in range(4):
+        if wp.cast(rotation[k], wp.int32) != wp.cast(previous_rotation[k], wp.int32):
+            return True
+    for k in range(6):
+        if wp.cast(body_qd[body][k], wp.int32) != wp.cast(previous_qd[body][k], wp.int32):
+            return True
+    return False
+
+
+@wp.func_native(
+    snippet="""
+#if defined(__CUDA_ARCH__)
+    return __any_sync(0xffffffffu, changed);
+#else
+    return changed;
+#endif
+"""
+)
+def _sleep_fk_any_lane(changed: bool) -> bool: ...
+
+
+@wp.kernel(enable_backward=False)
+def build_sleep_fk_mask_kernel(
+    joints_per_world: int,
+    articulation_start: wp.array[int],
+    articulation_end: wp.array[int],
+    joint_order: wp.array[int],
+    joint_parent: wp.array[int],
+    joint_child: wp.array[int],
+    joint_q_start: wp.array[int],
+    joint_qd_start: wp.array[int],
+    joint_treeid: wp.array[int],
+    tree_awake: wp.array2d[int],
+    joint_q: wp.array[float],
+    joint_qd: wp.array[float],
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    valid: wp.array[int],
+    previous_joint_q: wp.array[float],
+    previous_joint_qd: wp.array[float],
+    previous_body_q: wp.array[wp.transform],
+    previous_body_qd: wp.array[wp.spatial_vector],
+    mask: wp.array[bool],
+):
+    """Select articulations whose FK inputs or outputs changed, or contain an awake tree."""
+    articulation, lane = wp.tid()
+    changed = valid[0] == 0
+    for k in range(articulation_start[articulation] + lane, articulation_end[articulation], 32):
+        joint = k
+        if joint_order:
+            joint = joint_order[k]
+        if not changed:
+            tree = joint_treeid[joint]
+            if tree == -2:
+                # An unrepresented Newton body cannot be classified from MuJoCo's sleep arrays.
+                changed = True
+            elif tree >= 0 and tree_awake[joint // joints_per_world, tree] != 0:
+                changed = True
+        for q in range(joint_q_start[joint], joint_q_start[joint + 1]):
+            value = joint_q[q]
+            if not changed and wp.cast(value, wp.int32) != wp.cast(previous_joint_q[q], wp.int32):
+                changed = True
+            previous_joint_q[q] = value
+        for qd in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
+            value = joint_qd[qd]
+            if not changed and wp.cast(value, wp.int32) != wp.cast(previous_joint_qd[qd], wp.int32):
+                changed = True
+            previous_joint_qd[qd] = value
+        if not changed:
+            if _sleep_fk_body_changed(joint_child[joint], body_q, body_qd, previous_body_q, previous_body_qd):
+                changed = True
+            elif _sleep_fk_body_changed(joint_parent[joint], body_q, body_qd, previous_body_q, previous_body_qd):
+                changed = True
+    changed = _sleep_fk_any_lane(changed)
+    if lane == 0:
+        mask[articulation] = changed
+
+
+@wp.kernel(enable_backward=False)
+def snapshot_sleep_fk_bodies_kernel(
+    body_q: wp.array[wp.transform],
+    body_qd: wp.array[wp.spatial_vector],
+    previous_q: wp.array[wp.transform],
+    previous_qd: wp.array[wp.spatial_vector],
+    valid: wp.array[int],
+):
+    body = wp.tid()
+    previous_q[body] = body_q[body]
+    previous_qd[body] = body_qd[body]
+    if body == 0:
+        valid[0] = 1
+
+
+@wp.kernel(enable_backward=False)
+def check_sleep_state_sync_kernel(
+    ntree_awake: wp.array[wp.int32],
+    already_synced_asleep: wp.array[wp.int32],
+    should_sync: wp.array[wp.int32],
+):
+    """Sync Newton state while any world has awake trees and on the transition step to full sleep."""
+    any_awake = wp.int32(0)
+    for w in range(ntree_awake.shape[0]):
+        if ntree_awake[w] > 0:
+            any_awake = wp.int32(1)
+            break
+    if any_awake > 0:
+        should_sync[0] = 1
+        already_synced_asleep[0] = 0
+    elif already_synced_asleep[0] == 0:
+        should_sync[0] = 1
+        already_synced_asleep[0] = 1
+    else:
+        should_sync[0] = 0
+
+
+@wp.kernel(enable_backward=False)
+def clear_flag_if_world_selected_kernel(
+    world_mask: wp.array[wp.bool],
+    flag: wp.array[wp.int32],
+):
+    """Clear a sleep sync flag when no mask is supplied or any world is selected."""
+    if not world_mask:
+        flag[0] = 0
+        return
+    for w in range(world_mask.shape[0]):
+        if world_mask[w]:
+            flag[0] = 0
+            return
 
 
 @wp.kernel(enable_backward=False)

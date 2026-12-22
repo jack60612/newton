@@ -46,6 +46,7 @@ if TYPE_CHECKING:
     from ..actuators.actuator import Actuator
     from ..actuators.power_supplies import PowerSupplyBase
     from ..geometry.optix import OptixShapes
+    from ..geometry.ray_opacity import RayOpacityTable
     from ..utils.heightfield import HeightfieldData
 
 
@@ -310,6 +311,11 @@ class _ShapeCollisionFilterPairs(AbstractSet[tuple[int, int]]):
         index = np.searchsorted(self._packed, codes)
         in_range = index < self._packed.shape[0]
         return in_range & (self._packed[np.minimum(index, self._packed.shape[0] - 1)] == codes)
+
+    def iter_chunks(self, chunk_size: int = 16384) -> Iterator[np.ndarray]:
+        """Yield canonical pairs in bounded chunks without caching the full array."""
+        for start in range(0, self._packed.shape[0], chunk_size):
+            yield _unpack_shape_pair_codes(self._packed[start : start + chunk_size])
 
     def pairs_array(self) -> np.ndarray:
         """Canonical pairs sorted lexicographically, shape [pair_count, 2].
@@ -1276,6 +1282,8 @@ class Model:
         """Local-space AABB per shape (min/max) for mesh and gaussian shapes, shape ``[shape_count, 2]`` [m]."""
         self.bvh_shape_world_transforms: wp.array[wp.transformf] | None = None
         """World-space shape transforms computed during shape BVH build/refit, shape ``[shape_count]`` [m, unitless quaternion]."""
+        self._ray_opacity: RayOpacityTable | None = None
+        """Model-owned cutout resources for ray queries and rendering."""
 
         self.optix_shapes: OptixShapes | None = None
         """OptiX acceleration over selected shapes, the counterpart of :attr:`bvh_shapes` for
@@ -2451,9 +2459,11 @@ class Model:
             compute_shape_local_bounds,
             compute_shape_world_transforms_launch,
         )
+        from ..geometry.ray_opacity import RayOpacityTable  # noqa: PLC0415
 
         if self.shape_count == 0:
             return
+        self._ray_opacity = RayOpacityTable(self)
 
         device = self.device
         shape_count = self.shape_count
