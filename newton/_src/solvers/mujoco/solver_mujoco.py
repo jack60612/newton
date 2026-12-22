@@ -42,7 +42,7 @@ from ...sim.articulation import eval_fk
 from ...sim.collide import _estimate_rigid_contact_max, _estimate_rigid_contact_max_per_world
 from ...sim.contacts import GENERATION_SENTINEL as _GENERATION_SENTINEL
 from ...sim.graph_coloring import color_graph
-from ...utils import topological_sort, tree_joint_mask
+from ...utils import topological_sort
 from ...utils.benchmark import event_scope
 from ...utils.deprecation import warn_deprecation
 from ...utils.import_utils import string_to_warp
@@ -116,7 +116,6 @@ from .kernels import (
     eval_mujoco_coupling_effective_mass_block_kernel,
     eval_mujoco_coupling_effective_mass_kernel,
     eval_mujoco_coupling_gravity_acceleration_kernel,
-    eval_standalone_root_ref_poses,
     frictionloss_force_from_efc_kernel,
     hinge_connect_anchor,
     mass_matrix_diagonal_kernel,
@@ -12786,65 +12785,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         )
         return ref_q
 
-    @staticmethod
-    def _compute_body_poses_at_qref(
-        model: Model,
-        ref_q: wp.array,
-        ref_qd: wp.array | None = None,
-        ref_body_q: wp.array | None = None,
-        ref_body_qd: wp.array | None = None,
-        standalone_roots: wp.array | None = None,
-    ) -> wp.array:
-        """Compute body transforms at the reference joint configuration.
-
-        Runs :func:`newton.eval_fk` with the given ``ref_q`` and zero
-        velocities to obtain world-space body transforms at the reference
-        pose.
-
-        Args:
-            model: The Newton :class:`Model`.
-            ref_q: Reference joint coordinates [m or rad],
-                ``wp.array[wp.float32]``, shape ``[joint_coord_count]``.
-
-        Returns:
-            Body transforms at the reference pose [m],
-            ``wp.array[wp.transform]``, shape ``[body_count]``.
-        """
-        if ref_qd is None:
-            ref_qd = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=model.device)
-        if ref_body_q is None:
-            ref_body_q = wp.zeros(model.body_count, dtype=wp.transform, device=model.device)
-        if ref_body_qd is None:
-            ref_body_qd = wp.zeros(model.body_count, dtype=wp.spatial_vector, device=model.device)
-        # FK leaves standalone static bodies untouched.
-        wp.copy(ref_body_q, model.body_q)
-
-        ref_state = State()
-        ref_state.body_q = ref_body_q
-        ref_state.body_qd = ref_body_qd
-        eval_fk(model, ref_q, ref_qd, ref_state)
-        if standalone_roots is not None and len(standalone_roots):
-            wp.launch(
-                eval_standalone_root_ref_poses,
-                dim=len(standalone_roots),
-                inputs=[
-                    standalone_roots,
-                    model.joint_type,
-                    model.joint_child,
-                    model.joint_q_start,
-                    model.joint_qd_start,
-                    model.joint_dof_dim,
-                    model.joint_axis,
-                    model.joint_X_p,
-                    model.joint_X_c,
-                    ref_q,
-                    ref_qd,
-                ],
-                outputs=[ref_body_q],
-                device=model.device,
-            )
-        return ref_body_q
-
     def _notify_connect_constraints_changed(
         self,
         update_anchor_rel_xform_at_ref_pose: bool,
@@ -12867,14 +12807,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         if update_anchor_rel_xform_at_ref_pose:
             ref_q = SolverMuJoCo._build_ref_q(model, self._notify_ref_q)
-            ref_body_q = SolverMuJoCo._compute_body_poses_at_qref(
-                model,
-                ref_q,
-                self._notify_ref_qd,
-                self._notify_ref_body_q,
-                self._notify_ref_body_qd,
-                self._standalone_dynamic_roots,
-            )
             wp.launch(
                 update_connect_constraint_rel_xform_at_qref_kernel,
                 inputs=[

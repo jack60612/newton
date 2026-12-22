@@ -1014,8 +1014,10 @@ def intersect_ray(
             getattr(source, "opacity_threshold", None) for source in model._variant_shape_source
         ):
             raise ValueError("OptiX raycasting does not support opacity cutouts")
-        if ray_enabled is not None or ray_count is not None:
-            raise ValueError("OptiX raycasting does not support ray masks or counts")
+        if ray_count is not None:
+            raise ValueError("The OptiX backend does not support ray_count")
+        if ray_enabled is not None:
+            raise ValueError("The OptiX backend does not support ray_enabled")
         if out_truncated is not None:
             out_truncated.zero_()
         if out_alpha_rejections is not None:

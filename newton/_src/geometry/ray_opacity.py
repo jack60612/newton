@@ -262,7 +262,7 @@ def make_mesh_cutout_intersection(compute_normal: bool):
         material: RayOpacity,
         scalar_opacity: wp.float32,
     ) -> tuple[wp.float32, wp.vec3f, wp.float32, wp.float32, wp.int32]:
-        if mesh_id == wp.handle(0) or max_t <= 0.0:
+        if not mesh_id or max_t <= 0.0:
             return -1.0, wp.vec3f(0.0), 0.0, 0.0, -1
         end = origin + direction * max_t
         query = wp.mesh_query_aabb(mesh_id, wp.min(origin, end), wp.max(origin, end))

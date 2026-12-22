@@ -3981,15 +3981,13 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
         self.assertEqual(effective(set(filters)), effective(set(retained)))
 
     def test_body_excludes_ignore_bodies_without_collision_shapes(self):
-        class ModelStub:
-            def __init__(self):
-                self.body_shapes = {0: [0, 1], 1: [], 2: [2], 3: [3], 4: [4]}
-
-            def shape_collision_filter_pairs_array(self):
-                return np.array([(0, 2), (1, 2), (0, 3)], dtype=np.int64)
-
-        model = ModelStub()
-        colliding_shapes = np.array([0, 1, 2, 3])
+        builder = newton.ModelBuilder()
+        bodies = [builder.add_body() for _ in range(5)]
+        shapes = [builder.add_shape_sphere(bodies[i], radius=0.1) for i in (0, 0, 2, 3, 4)]
+        for a, b in ((0, 2), (1, 2), (0, 3)):
+            builder.add_shape_collision_filter_pair(shapes[a], shapes[b])
+        model = builder.finalize(device="cpu")
+        colliding_shapes = np.array(shapes[:4])
         expected = [(0, 2)]
         for bodies in ([0, 2, 3], [0, 1, 2, 3, 4]):
             with self.subTest(bodies=bodies):
