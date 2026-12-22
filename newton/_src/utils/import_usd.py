@@ -411,6 +411,7 @@ def parse_usd(
     hide_collision_shapes: bool = False,
     force_show_colliders: bool = False,
     parse_mujoco_options: bool = True,
+    mujoco_native_collision_masks: bool = False,
     mesh_maxhullvert: int | None = None,
     schema_resolvers: list[SchemaResolver] | None = None,
     force_position_velocity_actuation: bool = False,
@@ -429,8 +430,8 @@ def parse_usd(
 
     When MuJoCo custom attributes are registered, colliders authoring both
     ``mjc:contype`` and ``mjc:conaffinity`` preserve their 32-bit masks in a
-    mask domain local to this import. These masks also restrict Newton collision
-    groups and pairs; explicit ``physics:filteredPairs`` remain excluded.
+    mask domain local to this import. By default these masks also restrict Newton collision
+    groups and pairs; explicit ``physics:filteredPairs`` remain excluded in either mode.
 
     Args:
         builder: The :class:`ModelBuilder` to add the bodies and joints to.
@@ -557,6 +558,8 @@ def parse_usd(
             ``hide_collision_shapes=True`` still suppresses the VISIBLE flag for
             colliders on bodies with visual-only geometry. Default is False.
         parse_mujoco_options: Whether MuJoCo solver options from the PhysicsScene should be parsed. If False, solver options are not loaded and custom attributes retain their default values; the scene's ``mjc:flag:filterparent``, which sets ``collision_filter_parent`` on imported joints that do not author ``physics:collisionEnabled``, is then ignored as well. Default is True.
+        mujoco_native_collision_masks: Keep the authored masks for native MuJoCo contacts without lowering
+            them to Newton shape filters. Requires complete masks and a single positive Newton collision group.
         convert_mjc_equality_constraints: Whether MuJoCo CONNECT and WELD equality schemas should be converted to
             Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
             loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
@@ -2719,8 +2722,22 @@ def parse_usd(
         body_owner=_deformable_prims.body_owner,
     )
 
-    # Intersect authored masks with USD and builder collision restrictions.
-    if collision_mask_domain_attr is not None:
+    # Native MuJoCo applies its bit masks directly. In that mode, expanding
+    # masked-out pairs is redundant and can be quadratic in the shape count.
+    if mujoco_native_collision_masks:
+        groups = set()
+        for shape in path_shape_map.values():
+            if not (builder.shape_flags[shape] & ShapeFlags.COLLIDE_SHAPES):
+                continue
+            group = int(builder.shape_collision_group[shape])
+            if group == 0:
+                continue
+            if collision_mask_domain_attr is None or collision_mask_domain_attr.values.get(shape) != collision_mask_domain:
+                raise ValueError("Native MuJoCo USD mask import requires authored masks on all colliding shapes.")
+            groups.add(group)
+        if groups and (len(groups) != 1 or min(groups) <= 0):
+            raise ValueError("Native MuJoCo USD mask import requires a single positive collision group.")
+    elif collision_mask_domain_attr is not None:
         _restrict_to_collision_masks(builder, collision_mask_domain_attr, collision_mask_domain)
 
     def _resolve_newton_mimic(joint_prim: Usd.Prim) -> tuple[Sdf.Path | None, float, float]:

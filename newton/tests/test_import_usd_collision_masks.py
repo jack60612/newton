@@ -77,25 +77,35 @@ class TestUsdCollisionMasks(unittest.TestCase):
                         self.assertEqual(int(solver.mj_model.geom_conaffinity[geom]), masks[index][1])
 
     def test_filtered_pairs_narrow_masks(self):
-        """Keep explicit filtered pairs and mask restrictions during solver fallback."""
+        """Native contacts keep both raw masks and explicit USD shape filters."""
+        import mujoco
+
         stage = self._stage([[(1, 0), (2, 0)], [(0, 1), (0, 3)]])
         UsdPhysics.FilteredPairsAPI.Apply(stage.GetPrimAtPath("/body0/shape0")).CreateFilteredPairsRel().AddTarget(
             Sdf.Path("/body1/shape0")
         )
-        builder = self._builder()
-        result = builder.add_usd(stage, load_visual_shapes=False)
-        shapes = result["path_shape_map"]
-        model = builder.finalize(device="cpu")
-        expected = {
-            tuple(sorted((shapes["/body0/shape0"], shapes["/body1/shape1"]))),
-            tuple(sorted((shapes["/body0/shape1"], shapes["/body1/shape1"]))),
-        }
-        self.assertEqual(set(map(tuple, model.shape_contact_pairs.numpy())), expected)
-        solver = self._solver(model)
-        for a in range(2):
-            for b in range(2):
-                shape_a, shape_b = shapes[f"/body0/shape{a}"], shapes[f"/body1/shape{b}"]
-                self.assertEqual(self._masks_allow(solver, shape_a, shape_b), b == 1)
+        for native_masks in (False, True):
+            with self.subTest(native_masks=native_masks):
+                builder = self._builder()
+                result = builder.add_usd(
+                    stage, load_visual_shapes=False, mujoco_native_collision_masks=native_masks
+                )
+                shapes = result["path_shape_map"]
+                model = builder.finalize(device="cpu")
+                expected = {
+                    tuple(sorted((shapes["/body0/shape0"], shapes["/body1/shape1"]))),
+                    tuple(sorted((shapes["/body0/shape1"], shapes["/body1/shape1"]))),
+                }
+                if native_masks:
+                    # Geometry-side filters hold only authored exclusions, not the raw mask graph.
+                    self.assertEqual(len(builder.shape_collision_filter_pairs), 1)
+                else:
+                    self.assertEqual(set(map(tuple, model.shape_contact_pairs.numpy())), expected)
+                solver = self._solver(model)
+                mujoco.mj_forward(solver.mj_model, solver.mj_data)
+                mapping = solver.mjc_geom_to_newton_shape.numpy()[0]
+                actual = {tuple(sorted(mapping[list(contact.geom)])) for contact in solver.mj_data.contact}
+                self.assertEqual(actual, expected)
 
     def test_separate_import_domains(self):
         """Keep repeated USD imports independent when compiling collision masks."""

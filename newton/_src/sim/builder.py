@@ -5524,6 +5524,7 @@ class ModelBuilder:
         hide_collision_shapes: bool = False,
         force_show_colliders: bool = False,
         parse_mujoco_options: bool = True,
+        mujoco_native_collision_masks: bool = False,
         mesh_maxhullvert: int | None = None,
         schema_resolvers: list[SchemaResolver] | None = None,
         force_position_velocity_actuation: bool = False,
@@ -5664,6 +5665,10 @@ class ModelBuilder:
                 ``hide_collision_shapes=True`` still suppresses the VISIBLE flag for
                 colliders on bodies with visual-only geometry. Default is False.
             parse_mujoco_options: Whether MuJoCo solver options from the PhysicsScene should be parsed. If False, solver options are not loaded and custom attributes retain their default values; the scene's ``mjc:flag:filterparent``, which sets ``collision_filter_parent`` on imported joints that do not author ``physics:collisionEnabled``, is then ignored as well. Default is True.
+            mujoco_native_collision_masks: Retain authored MuJoCo collision masks without expanding them into
+                Newton filtered pairs. Use only with native MuJoCo contact generation and one shared authored
+                mask domain with a single positive Newton collision group. Explicit USD filters still apply.
+                Defaults to False.
             convert_mjc_equality_constraints: Whether MuJoCo CONNECT and WELD equality schemas should be converted to
                 Newton loop joints while preserving MuJoCo equality metadata for SolverMuJoCo. A weld becomes a FIXED
                 loop joint, or a BALL loop joint when its ``torquescale`` is 0 (see "Link-break welds and MuJoCo
@@ -5877,6 +5882,7 @@ class ModelBuilder:
             hide_collision_shapes=hide_collision_shapes,
             force_show_colliders=force_show_colliders,
             parse_mujoco_options=parse_mujoco_options,
+            mujoco_native_collision_masks=mujoco_native_collision_masks,
             mesh_maxhullvert=mesh_maxhullvert,
             schema_resolvers=schema_resolvers,
             force_position_velocity_actuation=force_position_velocity_actuation,
