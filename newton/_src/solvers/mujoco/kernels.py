@@ -4669,18 +4669,6 @@ def _sleep_fk_body_changed(
     return False
 
 
-@wp.func_native(
-    snippet="""
-#if defined(__CUDA_ARCH__)
-    return __any_sync(0xffffffffu, changed);
-#else
-    return changed;
-#endif
-"""
-)
-def _sleep_fk_any_lane(changed: bool) -> bool: ...
-
-
 @wp.kernel(enable_backward=False)
 def build_sleep_fk_mask_kernel(
     joints_per_world: int,
@@ -4707,7 +4695,7 @@ def build_sleep_fk_mask_kernel(
     """Select articulations whose FK inputs or outputs changed, or contain an awake tree."""
     articulation, lane = wp.tid()
     changed = valid[0] == 0
-    for k in range(articulation_start[articulation] + lane, articulation_end[articulation], 32):
+    for k in range(articulation_start[articulation] + lane, articulation_end[articulation], wp.block_dim()):
         joint = k
         if joint_order:
             joint = joint_order[k]
@@ -4720,22 +4708,22 @@ def build_sleep_fk_mask_kernel(
                 changed = True
         for q in range(joint_q_start[joint], joint_q_start[joint + 1]):
             value = joint_q[q]
-            if not changed and wp.cast(value, wp.int32) != wp.cast(previous_joint_q[q], wp.int32):
+            if changed or wp.cast(value, wp.int32) != wp.cast(previous_joint_q[q], wp.int32):
+                previous_joint_q[q] = value
                 changed = True
-            previous_joint_q[q] = value
         for qd in range(joint_qd_start[joint], joint_qd_start[joint + 1]):
             value = joint_qd[qd]
-            if not changed and wp.cast(value, wp.int32) != wp.cast(previous_joint_qd[qd], wp.int32):
+            if changed or wp.cast(value, wp.int32) != wp.cast(previous_joint_qd[qd], wp.int32):
+                previous_joint_qd[qd] = value
                 changed = True
-            previous_joint_qd[qd] = value
         if not changed:
             if _sleep_fk_body_changed(joint_child[joint], body_q, body_qd, previous_body_q, previous_body_qd):
                 changed = True
             elif _sleep_fk_body_changed(joint_parent[joint], body_q, body_qd, previous_body_q, previous_body_qd):
                 changed = True
-    changed = _sleep_fk_any_lane(changed)
+    changes = wp.tile_max(wp.tile(int(changed)))[0]
     if lane == 0:
-        mask[articulation] = changed
+        mask[articulation] = changes != 0
 
 
 @wp.kernel(enable_backward=False)
