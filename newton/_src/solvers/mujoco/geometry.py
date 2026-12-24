@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 
 import numpy as np
@@ -149,18 +150,37 @@ def _layout_collision_excluded_pairs(model: Model, layout: ShapeLayout) -> tuple
     shape_to_slot = np.full(model.shape_count, -1, dtype=np.int32)
     shape_to_slot[layout.world_shapes[present]] = np.broadcast_to(np.arange(count), present.shape)[present]
     worlds = model.shape_world.numpy()
-    excluded_set: set[tuple[int, int]] = set()
+    excluded_counts: Counter[int] = Counter()
     for pairs in model._shape_collision_filter_pairs.iter_chunks(_PAIR_CHUNK_SIZE):
         pair_worlds = worlds[pairs]
         pairs = pairs[(pair_worlds[:, 0] == pair_worlds[:, 1]) | np.any(pair_worlds < 0, axis=1)]
         slots = shape_to_slot[pairs]
         slots = slots[np.all(slots >= 0, axis=1)]
         slots = slots[layout.body_indices[slots[:, 0]] != layout.body_indices[slots[:, 1]]]
-        excluded_set.update(map(tuple, np.sort(slots, axis=1).tolist()))
-    excluded = np.asarray(sorted(excluded_set), dtype=np.int32).reshape(-1, 2)
+        low, high = np.minimum(slots[:, 0], slots[:, 1]), np.maximum(slots[:, 0], slots[:, 1])
+        keys, occurrences = np.unique(low.astype(np.int64) * count + high, return_counts=True)
+        excluded_counts.update(dict(zip(keys.tolist(), occurrences.tolist(), strict=True)))
+    if not excluded_counts:
+        return slot_groups, np.empty((0, 2), dtype=np.int32)
+    keys = sorted(excluded_counts)
+    actual = np.fromiter((excluded_counts[key] for key in keys), dtype=np.int64, count=len(keys))
+    excluded = np.column_stack(np.divmod(keys, count)).astype(np.int32)
+    # Filter records are unique. A consistent template excludes one physical
+    # pair for each world in which both slots exist, or one pair total when
+    # both shapes are global. Only mismatches need another membership query.
+    missing = ~present.all(axis=0)
+    global_shape = worlds[layout.representative_shapes] < 0
+    expected = np.full(len(excluded), layout.world_shapes.shape[0], dtype=np.int64)
+    expected[global_shape[excluded].all(axis=1)] = 1
+    partial = np.flatnonzero(missing[excluded].any(axis=1))
+    for start in range(0, len(partial), _PAIR_CHUNK_SIZE):
+        portion = partial[start : start + _PAIR_CHUNK_SIZE]
+        left, right = excluded[portion].T
+        expected[portion] = np.count_nonzero(present[:, left] & present[:, right], axis=0)
+    suspect = excluded[actual != expected]
     for world, shapes in enumerate(layout.world_shapes):
-        for start in range(0, len(excluded), _PAIR_CHUNK_SIZE):
-            pairs = shapes[excluded[start : start + _PAIR_CHUNK_SIZE]]
+        for start in range(0, len(suspect), _PAIR_CHUNK_SIZE):
+            pairs = shapes[suspect[start : start + _PAIR_CHUNK_SIZE]]
             pairs = pairs[np.all(pairs >= 0, axis=1)]
             if len(pairs) and not np.all(model.shape_collision_filter_mask(pairs)):
                 raise ValueError(
