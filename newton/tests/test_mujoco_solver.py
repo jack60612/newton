@@ -3919,6 +3919,29 @@ class TestMuJoCoSolverCollisionMasks(unittest.TestCase):
                     expected,
                 )
 
+    def test_static_excludes_preserve_partially_filtered_body(self):
+        for unselected_filters in (False, True):
+            with self.subTest(unselected_filters=unselected_filters):
+                builder = newton.ModelBuilder()
+                full, partial = builder.add_body(), builder.add_body()
+                a, b = (builder.add_shape_sphere(full, radius=0.1) for _ in range(2))
+                c, d = (builder.add_shape_sphere(partial, radius=0.1) for _ in range(2))
+                floor = builder.add_shape_plane()
+                wall = builder.add_shape_box(-1, hx=0.1, hy=0.1, hz=0.1)
+                for shape in (a, b, c):
+                    builder.add_shape_collision_filter_pair(floor, shape)
+                if unselected_filters:
+                    for _ in range(12):
+                        unrelated_body = builder.add_body()
+                        unrelated = builder.add_shape_sphere(unrelated_body, radius=0.1)
+                        builder.add_shape_collision_filter_pair(floor, unrelated)
+                model = builder.finalize(device="cpu")
+
+                self.assertEqual(
+                    SolverMuJoCo._find_static_collision_filter_pairs(model, np.array([wall, d, floor, c, b, a])),
+                    [(floor, full)],
+                )
+
     def test_large_graph_skips_before_pair_enumeration(self):
         """Skip large mask graphs before enumerating every shape pair."""
 

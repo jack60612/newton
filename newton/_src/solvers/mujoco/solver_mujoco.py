@@ -8052,35 +8052,43 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
     @staticmethod
     def _find_static_collision_filter_pairs(model: Model, selected_shapes: np.ndarray) -> list[tuple[int, int]]:
         """Find world-owned shape/whole-body filters representable as native excludes."""
+        filters = model.shape_collision_filter_pairs
+        if not filters:
+            return []
         shape_body = model.shape_body.numpy()
-        if not np.any(shape_body[selected_shapes] < 0):
+        static = shape_body[selected_shapes] < 0
+        static_shapes = selected_shapes[static]
+        dynamic = selected_shapes[~static]
+        if not len(static_shapes) or not len(dynamic):
             return []
-        selected = set(map(int, selected_shapes))
-        candidates = set()
+        body_count = np.bincount(shape_body[dynamic])
+        if len(static_shapes) * len(dynamic) <= len(filters):
+            # Search only pairs in the export template. Replication multiplies the
+            # model's filter set, but doesn't increase this candidate rectangle.
+            pairs = np.empty((len(dynamic), 2), dtype=np.int64)
+            pairs[:, 1] = dynamic
+            result = []
+            for shape in np.sort(static_shapes):
+                pairs[:, 0] = shape
+                found = model.shape_collision_filter_mask(pairs)
+                counts = np.bincount(shape_body[dynamic[found]], minlength=len(body_count))
+                complete = np.flatnonzero((counts != 0) & (counts == body_count))
+                result.extend((int(shape), int(body)) for body in complete)
+            return result
+
+        # If the filter set is smaller than the full template cross product,
+        # count its selected pairs in bounded chunks without scanning them in Python.
+        selected = np.zeros(model.shape_count, dtype=bool)
+        selected[selected_shapes] = True
+        counts = {}
         for chunk in model._shape_collision_filter_pairs.iter_chunks():
-            for shape_a, shape_b in chunk:
-                if shape_a not in selected or shape_b not in selected:
-                    continue
-                body_a, body_b = int(shape_body[shape_a]), int(shape_body[shape_b])
-                if body_a < 0 <= body_b:
-                    candidates.add((int(shape_a), body_b))
-                elif body_b < 0 <= body_a:
-                    candidates.add((int(shape_b), body_a))
-        candidates = sorted(candidates)
-        pairs = []
-        counts = []
-        for shape, body in candidates:
-            shapes = [other for other in model.body_shapes[body] if other in selected]
-            counts.append(len(shapes))
-            pairs.extend((shape, other) for other in shapes)
-        if not pairs:
-            return []
-        filtered = model.shape_collision_filter_mask(np.asarray(pairs, dtype=np.int64))
-        counts = np.asarray(counts, dtype=np.int64)
-        ends = np.cumsum(counts)
-        unfiltered = np.concatenate(([0], np.cumsum(~filtered)))
-        complete = unfiltered[ends] == unfiltered[ends - counts]
-        return [candidates[index] for index in np.flatnonzero(complete)]
+            pairs = chunk[selected[chunk].all(axis=1)]
+            owners = shape_body[pairs]
+            cross = (owners[:, 0] < 0) != (owners[:, 1] < 0)
+            for (a, b), (body_a, body_b) in zip(pairs[cross], owners[cross], strict=True):
+                key = (int(a), int(body_b)) if body_a < 0 else (int(b), int(body_a))
+                counts[key] = counts.get(key, 0) + 1
+        return sorted(key for key, count in counts.items() if count == body_count[key[1]])
 
     @staticmethod
     def _compile_newton_collision_masks(model: Model, selected_shapes: np.ndarray):
