@@ -91,11 +91,11 @@ class ModelConstantsRefresh:
         """Refresh selected worlds after live and source numeric-property writes.
 
         Supports eager execution and CUDA graph recording/replay. No device
-        allocation occurs here. During CUDA capture a conditional node skips
-        all work when the device mask is empty. The MuJoCo Warp inverse-weight
-        solves run for selected worlds only; the cheap per-world notification
-        kernels run for all worlds and unselected worlds are restored. Eager CUDA
-        execution skips the empty-mask check, avoiding condition readback.
+        allocation occurs here. An empty mask skips the whole refresh: an eager
+        CUDA call reads one flag, while capture records a device conditional
+        without a readback. The MuJoCo Warp inverse-weight solves run for selected
+        worlds only; the cheap per-world notification kernels run for all worlds
+        and unselected worlds are restored.
         Topology, references, limits, body flags and buffer identities must remain
         unchanged since preparation.
         """
@@ -106,10 +106,7 @@ class ModelConstantsRefresh:
             wp.launch(
                 _any_world, self.nworld, inputs=[world_mask, self.int_mask, self.condition], device=self.solver.device
             )
-            if self.solver.device.is_cuda and not self.solver.device.is_capturing:
-                self._refresh(world_mask)
-            else:
-                wp.capture_if(self.condition, self._refresh, world_mask=world_mask)
+            wp.capture_if(self.condition, self._refresh, world_mask=world_mask)
 
     def _refresh(self, world_mask: wp.array[wp.bool]) -> None:
         s = self.solver

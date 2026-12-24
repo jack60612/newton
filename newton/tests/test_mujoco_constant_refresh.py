@@ -217,7 +217,11 @@ def test_release_constants_host_parity(device, kinematic):
         original_rotor = solver.model.joint_armature.numpy().copy()
         assert np.all(solver.mjw_model.dof_armature.numpy()[:, 3:6] > 0)
         addresses = [values.ptr for values, _, _ in refresh.saved]
-        mask = wp.array([True, False], dtype=wp.bool)
+        mask = wp.array([False, False], dtype=wp.bool)
+        solver._last_contact_generation.fill_(17)
+        refresh(mask)
+        assert solver._last_contact_generation.numpy()[0] == 17
+        mask.assign([True, False])
         _release(solver, mask)
         _release(reference, mask)
         refresh(mask)
@@ -253,10 +257,9 @@ def test_release_constants_cuda_replay(deterministic):
         refresh = solver.prepare_model_constants_refresh()
         reference.prepare_model_constants_refresh()
         mask = wp.array([False, False], dtype=wp.bool)
-        # Warm kernels without releasing, then record. Recording must not change
-        # constants or consume the first release that arrives only on replay.
+        # Recording must not change constants or consume the first release
+        # that arrives only on replay.
         _release(solver, mask)
-        refresh(mask)
         before = _derived(solver)
         with wp.ScopedCapture() as capture:
             _release(solver, mask)
