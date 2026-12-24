@@ -694,7 +694,7 @@ class TestMuJoCoSleeping(unittest.TestCase):
             solver.step(state, state, control, contacts, 0.002)
             np.testing.assert_array_equal(solver.mjw_data.tree_asleep.numpy()[0] < 0, [True, False])
 
-    def _check_partial_sleep_fk(self, with_mocap: bool):
+    def _check_partial_sleep_fk(self, with_mocap: bool, extra_joints: int = 0):
         """Captured in-place steps preserve full FK through sleep, edits, wake, and reset."""
         if wp.get_cuda_device_count() == 0:
             self.skipTest("CUDA graph capture requires a CUDA device")
@@ -719,7 +719,18 @@ class TestMuJoCoSleeping(unittest.TestCase):
             fixed = builder.add_joint_fixed(
                 parent=sleeper, child=child, parent_xform=wp.transform((1.0, 0.0, 0.0), wp.quat_identity())
             )
-            builder.add_articulation([joint, fixed])
+            joints = [joint, fixed]
+            for i in range(extra_joints):
+                leaf = builder.add_link(mass=1.0, inertia=wp.mat33(np.eye(3)))
+                joints.append(
+                    builder.add_joint_revolute(
+                        parent=sleeper,
+                        child=leaf,
+                        axis=(0.0, 0.0, 1.0),
+                        parent_xform=wp.transform((1.0 + i, 0.0, 0.0), wp.quat_identity()),
+                    )
+                )
+            builder.add_articulation(joints)
             mocap_body = None
             mocap_joint = None
             if with_mocap:
@@ -791,6 +802,18 @@ class TestMuJoCoSleeping(unittest.TestCase):
             step_and_compare()
             self.assertEqual(int(solver.mjw_data.tree_awake.numpy()[0, 1]), 0)
 
+            if extra_joints:
+                # An edit in the last joint must participate in the block vote, even
+                # when that joint is processed in a subsequent round by its lane.
+                q = state.joint_q.numpy()
+                last = int(model.joint_q_start.numpy()[joints[-1]])
+                q[last] += 2.0e-7
+                state.joint_q.assign(q)
+                full_state.joint_q.assign(q)
+                before = state.body_q.numpy()[leaf].copy()
+                step_and_compare()
+                self.assertFalse(np.array_equal(state.body_q.numpy()[leaf], before))
+
             # Body outputs are writable too; restore them just as a full FK does.
             body_q = state.body_q.numpy()
             body_q[child, 0] += 0.25
@@ -833,6 +856,9 @@ class TestMuJoCoSleeping(unittest.TestCase):
 
     def test_partial_sleep_fk_matches_full_fk_with_mocap(self):
         self._check_partial_sleep_fk(with_mocap=True)
+
+    def test_partial_sleep_fk_tracks_edits_in_wide_articulation(self):
+        self._check_partial_sleep_fk(with_mocap=False, extra_joints=129)
 
     def test_multiworld_inplace_step_syncs_zero_velocity_and_selective_world_wake(self):
         model = _build_sleep_model(world_count=2)

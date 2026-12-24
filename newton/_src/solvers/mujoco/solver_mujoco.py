@@ -5176,6 +5176,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._sleep_should_sync: wp.array[wp.int32] | None = None
         self._sleep_fk_joint_treeid: wp.array[wp.int32] | None = None
         self._sleep_fk_mask: wp.array[wp.bool] | None = None
+        self._sleep_fk_mask_block_dim = 32
         self._sleep_fk_valid: wp.array[wp.int32] | None = None
         self._sleep_fk_joint_q: wp.array[wp.float32] | None = None
         self._sleep_fk_joint_qd: wp.array[wp.float32] | None = None
@@ -7786,9 +7787,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                     device=model.device,
                 )
             if update_body_state and sleep_fk:
-                wp.launch(
+                wp.launch_tiled(
                     build_sleep_fk_mask_kernel,
-                    dim=(model.articulation_count, 32),
+                    dim=model.articulation_count,
                     inputs=[
                         joints_per_world,
                         model.articulation_start,
@@ -7814,7 +7815,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                         self._sleep_fk_mask,
                     ],
                     device=model.device,
-                    block_dim=32,
+                    block_dim=self._sleep_fk_mask_block_dim,
                 )
                 eval_fk(model, state.joint_q, state.joint_qd, state, mask=self._sleep_fk_mask)
                 wp.launch(
@@ -11192,6 +11193,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 joint_treeid[mapped_child] = body_treeid[joint_child[mapped_child]]
                 self._sleep_fk_joint_treeid = wp.array(joint_treeid, dtype=wp.int32, device=model.device)
                 self._sleep_fk_mask = wp.empty(model.articulation_count, dtype=wp.bool, device=model.device)
+                max_joints = int(np.bincount(joint_articulation[joint_articulation >= 0]).max(initial=0))
+                self._sleep_fk_mask_block_dim = min(128, max(32, 1 << max(0, max_joints - 1).bit_length()))
                 self._sleep_fk_valid = wp.zeros(1, dtype=wp.int32, device=model.device)
                 self._sleep_fk_joint_q = wp.empty_like(model.joint_q)
                 self._sleep_fk_joint_qd = wp.empty_like(model.joint_qd)
