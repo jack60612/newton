@@ -738,12 +738,21 @@ class TestMuJoCoSleeping(unittest.TestCase):
                 mocap_joint = builder.add_joint_free(child=mocap_body)
                 builder.add_articulation([mocap_joint])
             model = builder.finalize()
-            solver = SolverMuJoCo(
-                model, enable_sleeping=True, sleep_tolerance=1.0e-3, iterations=2, disable_contacts=True
-            )
-            full_solver = SolverMuJoCo(
-                model, enable_sleeping=True, sleep_tolerance=1.0e-3, iterations=2, disable_contacts=True
-            )
+
+            def make_solver():
+                # The paired trajectories must be bitwise comparable before FK runs.
+                # Unordered native LDL reductions can differ on the wake step.
+                return SolverMuJoCo(
+                    model,
+                    enable_sleeping=True,
+                    sleep_tolerance=1.0e-3,
+                    iterations=2,
+                    disable_contacts=True,
+                    deterministic=wp.DeterministicMode.RUN_TO_RUN,
+                )
+
+            solver = make_solver()
+            full_solver = make_solver()
             full_solver._sleep_fk_joint_treeid = None
             state = model.state()
             full_state = model.state()
