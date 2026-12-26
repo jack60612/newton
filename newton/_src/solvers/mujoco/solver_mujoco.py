@@ -4964,6 +4964,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         kinematic_switchable_roots: bool = True,
         kinematic_root_mode: Literal["weld", "mocap"] = "weld",
         run_qacc_smooth: bool = False,
+        generalized_alpha_springs: bool = False,
     ):
         """
         Solver options (e.g., ``impratio``) follow this resolution priority:
@@ -5104,6 +5105,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                   movable joints below it, if a loop joint, equality constraint, mimic relationship,
                   tendon or relative site actuator involves it, or if its joint has an imported
                   ``springdamper``. See :ref:`mujoco-kinematic-root-mode`.
+            generalized_alpha_springs: If ``True``, the ``"discrete"`` integrator of MuJoCo Warp
+                advances passive joint, tendon and zero-gain actuator springs with a second-order
+                generalized-alpha rule, which keeps the authored damping of resolved modes.
+                Controlled actuators keep the default backward Euler rule. Not available on the
+                CPU backend.
             run_qacc_smooth: If ``False`` (default), MuJoCo Warp starts its Newton solver from the
                 previous step's acceleration and skips the unconstrained acceleration ``qacc_smooth``
                 and the factorization of the inertia matrix, which makes the step faster. Both are
@@ -5193,6 +5199,9 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         self._initial_model_sync = True
         self._deterministic = deterministic if deterministic is not None else wp.config.deterministic
         self._strict_capacity = strict_capacity
+        if generalized_alpha_springs and use_mujoco_cpu:
+            raise ValueError("generalized_alpha_springs requires MuJoCo Warp (use_mujoco_cpu=False)")
+        self._generalized_alpha_springs = generalized_alpha_springs
         if not use_mujoco_cpu and self._deterministic not in (
             wp.DeterministicMode.NOT_GUARANTEED,
             wp.DeterministicMode.RUN_TO_RUN,
@@ -6131,7 +6140,10 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             reset_world_buffers_kernel,
             dim=(d.nworld, buffer_dim),
             inputs=[
-                world_mask, *buffers, self._held_target_q, self._held_target_qd,
+                world_mask,
+                *buffers,
+                self._held_target_q,
+                self._held_target_qd,
                 d.overflow if self.enable_sleeping else None,
             ],
             device=self.model.device,
@@ -9299,16 +9311,13 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             and np.all(shape_mjc_collision_mask_domain[colliding_shapes] != MUJOCO_COLLISION_MASK_DOMAIN_UNSET)
             and np.unique(shape_mjc_collision_mask_domain[colliding_shapes]).shape[0] <= 1
         )
-        use_preserved_collision_masks = (
-            has_authored_collision_masks
-            and self._masks_cover_collision_filters(
-                model,
-                colliding_shapes,
-                shape_mjc_contype,
-                shape_mjc_conaffinity,
-                body_filters,
-                static_body_filters,
-            )
+        use_preserved_collision_masks = has_authored_collision_masks and self._masks_cover_collision_filters(
+            model,
+            colliding_shapes,
+            shape_mjc_contype,
+            shape_mjc_conaffinity,
+            body_filters,
+            static_body_filters,
         )
         compiled_masks = None
         compiled_collision_type = None
@@ -11102,6 +11111,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
                 self.mjw_model.opt.deterministic = (
                     flags.NONE if self._deterministic == wp.DeterministicMode.NOT_GUARANTEED else flags.ALL
                 )
+                self.mjw_model.opt.generalized_alpha_springs = self._generalized_alpha_springs
                 if not self._use_mujoco_contacts:
                     # MuJoCo Warp bounds constraint rows by the geom pairs its own
                     # filter allows and sizes deterministic buffers from that bound.
