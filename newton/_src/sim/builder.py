@@ -18383,36 +18383,42 @@ class ModelBuilder:
         """
         filter_pairs = self._shape_collision_filter_pairs
         chunks: list[np.ndarray] = []
-        if isinstance(filter_pairs, _BuilderShapeCollisionFilterPairs):
-            explicit_pairs = tuple(self._iter_validated_shape_collision_filter_pairs(filter_pairs.explicit_pairs))
-            if explicit_pairs:
-                chunks.append(np.asarray(explicit_pairs, dtype=np.int64).reshape((-1, 2)))
-            blocks = filter_pairs.blocks
-            self._validate_compact_shape_collision_filter_blocks(blocks)
-            # Replicated blocks share one local-pair template; replay each
-            # group of blocks as a single broadcast offset add.
-            starts_by_template: dict[int, tuple[np.ndarray, list[int]]] = {}
-            for block in blocks:
-                entry = starts_by_template.get(id(block.local_pairs))
-                if entry is None:
-                    template = np.asarray(block.local_pairs, dtype=np.int64).reshape((-1, 2))
-                    starts_by_template[id(block.local_pairs)] = (template, [block.shape_start])
-                else:
-                    entry[1].append(block.shape_start)
-            for template, starts in starts_by_template.values():
-                offsets = np.asarray(starts, dtype=np.int64)
-                chunks.append((template[None, :, :] + offsets[:, None, None]).reshape((-1, 2)))
-        else:
-            pairs = tuple(self._iter_validated_shape_collision_filter_pairs(filter_pairs))
-            if pairs:
-                chunks.append(np.asarray(pairs, dtype=np.int64).reshape((-1, 2)))
+        explicit = (
+            filter_pairs.explicit_pairs if isinstance(filter_pairs, _BuilderShapeCollisionFilterPairs) else filter_pairs
+        )
+        pairs = tuple(self._iter_validated_shape_collision_filter_pairs(explicit))
+        if pairs:
+            pair_array = np.asarray(pairs, dtype=np.int64)
+            chunks.append(_pack_shape_pair_codes(pair_array[:, 0], pair_array[:, 1]))
         weld_pairs = self._weld_group_filter_pairs()
         if weld_pairs.shape[0]:
-            chunks.append(weld_pairs)
+            chunks.append(_pack_shape_pair_codes(weld_pairs[:, 0], weld_pairs[:, 1]))
+        if isinstance(filter_pairs, _BuilderShapeCollisionFilterPairs):
+            blocks = filter_pairs.blocks
+            self._validate_compact_shape_collision_filter_blocks(blocks)
+            # Pack once per template, then translate both indices by each block's shape offset.
+            starts_by_template: dict[int, tuple[np.ndarray, list[int]]] = {}
+            for block in blocks:
+                key = id(block.local_pairs)
+                entry = starts_by_template.get(key)
+                if entry is None:
+                    template = np.asarray(block.local_pairs, dtype=np.int64)
+                    codes = _pack_shape_pair_codes(template[:, 0], template[:, 1])
+                    starts_by_template[key] = (codes, [block.shape_start])
+                else:
+                    entry[1].append(block.shape_start)
+            for codes, starts in starts_by_template.values():
+                offsets = np.asarray(starts, dtype=np.int64)
+                shifts = ((offsets << 32) | offsets)[:, None]
+                if not chunks and len(starts_by_template) == 1:
+                    # For disjoint, ordered blocks the sorted local template is already globally sorted.
+                    template = np.unique(codes)
+                    if np.all(template[-1] + shifts[:-1] < template[0] + shifts[1:]):
+                        return (template + shifts).ravel()
+                chunks.append((codes + shifts).ravel())
         if not chunks:
             return np.empty(0, dtype=np.int64)
-        all_pairs = np.concatenate(chunks, axis=0)
-        codes = _pack_shape_pair_codes(all_pairs[:, 0], all_pairs[:, 1])
+        codes = chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
         # Sort + mask instead of np.unique: NumPy's hash-based unique for 1-D
         # integers degrades badly on packed pair codes, and searchsorted needs
         # the sorted order anyway.

@@ -147,14 +147,33 @@ def _layout_collision_excluded_pairs(model: Model, layout: ShapeLayout) -> tuple
     present = layout.world_shapes >= 0
     if np.any(groups[layout.world_shapes[present]] != np.broadcast_to(slot_groups, present.shape)[present]):
         raise ValueError("Native MuJoCo collision groups must match across corresponding geom slots.")
-    shape_to_slot = np.full(model.shape_count, -1, dtype=np.int32)
-    shape_to_slot[layout.world_shapes[present]] = np.broadcast_to(np.arange(count), present.shape)[present]
+    filters = model._shape_collision_filter_pairs
+    if not filters:
+        return slot_groups, np.empty((0, 2), dtype=np.int32)
     worlds = model.shape_world.numpy()
+    shape_to_slot = np.full(model.shape_count, -1, dtype=np.int32)
+
+    if len(layout.world_shapes) == model.world_count > 1 and present.all():
+        shape_world_start = model.shape_world_start
+        assert shape_world_start is not None
+        starts = shape_world_start.numpy()[:-1]
+        local = worlds[layout.world_shapes[0]] >= 0
+        offsets = (starts[:-1] - starts[0])[:, None] * local
+        if np.array_equal(layout.world_shapes, layout.world_shapes[0] + offsets):
+            template = filters.repeated_world_pairs(starts)
+            if template is not None:
+                shape_to_slot[layout.world_shapes[0]] = np.arange(count, dtype=np.int32)
+                slots = shape_to_slot[template]
+                slots = slots[np.all(slots >= 0, axis=1)]
+                slots = slots[layout.body_indices[slots[:, 0]] != layout.body_indices[slots[:, 1]]]
+                return slot_groups, np.unique(np.sort(slots, axis=1), axis=0)
+
+    shape_to_slot[layout.world_shapes[present]] = np.broadcast_to(np.arange(count), present.shape)[present]
     excluded_counts: Counter[int] = Counter()
-    for pairs in model._shape_collision_filter_pairs.iter_chunks(_PAIR_CHUNK_SIZE):
+    for pairs in filters.iter_chunks(_PAIR_CHUNK_SIZE):
         pair_worlds = worlds[pairs]
-        pairs = pairs[(pair_worlds[:, 0] == pair_worlds[:, 1]) | np.any(pair_worlds < 0, axis=1)]
-        slots = shape_to_slot[pairs]
+        matching_world = (pair_worlds[:, 0] == pair_worlds[:, 1]) | np.any(pair_worlds < 0, axis=1)
+        slots = shape_to_slot[pairs[matching_world]]
         slots = slots[np.all(slots >= 0, axis=1)]
         slots = slots[layout.body_indices[slots[:, 0]] != layout.body_indices[slots[:, 1]]]
         low, high = np.minimum(slots[:, 0], slots[:, 1]), np.maximum(slots[:, 0], slots[:, 1])
@@ -232,8 +251,7 @@ def compile_layout_collision_exceptions(
     slot_groups, excluded = _layout_collision_excluded_pairs(model, layout)
     masks = authored_masks if authored_masks is not None else compile_newton_collision_groups(slot_groups)
     group_fallback = masks is None or (
-        reserve_flex_bit
-        and np.bitwise_or.reduce(masks.collision_type, initial=np.uint32(0)) == np.uint32(0xFFFFFFFF)
+        reserve_flex_bit and np.bitwise_or.reduce(masks.collision_type, initial=np.uint32(0)) == np.uint32(0xFFFFFFFF)
     )
     if group_fallback:
         contype = (slot_groups != 0).astype(np.uint32)

@@ -317,6 +317,41 @@ class _ShapeCollisionFilterPairs(AbstractSet[tuple[int, int]]):
         for start in range(0, self._packed.shape[0], chunk_size):
             yield _unpack_shape_pair_codes(self._packed[start : start + chunk_size])
 
+    def iter_selected_pairs(self, shapes: np.ndarray, shape_count: int) -> Iterator[np.ndarray]:
+        """Unpack only the filter range that can contain two selected shapes."""
+        if not len(shapes):
+            return
+        selected = np.zeros(shape_count, dtype=bool)
+        selected[shapes] = True
+        bounds = np.array([shapes.min(), int(shapes.max()) + 1], dtype=np.int64)
+        left, right = np.searchsorted(self._packed, bounds << 32)
+        chunk_size = 16384
+        for start in range(left, right, chunk_size):
+            pairs = _unpack_shape_pair_codes(self._packed[start : min(start + chunk_size, right)])
+            yield pairs[selected[pairs[:, 0]] & selected[pairs[:, 1]]]
+
+    def repeated_world_pairs(self, shape_starts: np.ndarray) -> np.ndarray | None:
+        """Return the first world's pairs if every world repeats them by a shape offset.
+
+        Reject filters involving global shapes or spanning different worlds;
+        those are not translated copies of first-world pairs.
+        """
+        starts = shape_starts.astype(np.int64)
+        bounds = np.searchsorted(self._packed, starts << 32)
+        count = bounds[1] - bounds[0]
+        if bounds[0] != 0 or bounds[-1] != len(self._packed) or np.any(np.diff(bounds) != count):
+            return None
+        template = self._packed[:count]
+        if np.any((template & 0xFFFFFFFF) >= starts[1]):
+            return None
+        shifted = np.empty_like(template)
+        for left, right, start in zip(bounds[1:-1], bounds[2:], starts[1:-1], strict=True):
+            offset = start - starts[0]
+            np.add(template, (offset << 32) | offset, out=shifted)
+            if not np.array_equal(self._packed[left:right], shifted):
+                return None
+        return _unpack_shape_pair_codes(template)
+
     def pairs_array(self) -> np.ndarray:
         """Canonical pairs sorted lexicographically, shape [pair_count, 2].
 

@@ -8004,8 +8004,6 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
         # Filtered pairs between different rows. The sparse filter set spans every
         # replicated world; read it only when it is smaller than the candidate
         # pairs of these shapes.
-        local_shape = np.full(model.shape_count, -1, dtype=np.int64)
-        local_shape[shapes] = np.arange(len(shapes))
         if len(shapes) * (len(shapes) - 1) // 2 < len(model.shape_collision_filter_pairs):
             first, second = np.triu_indices(len(shapes), k=1)
             cross = shape_row[first] != shape_row[second]
@@ -8013,8 +8011,14 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             filtered = model.shape_collision_filter_mask(np.stack((shapes[first], shapes[second]), axis=1))
             first, second = first[filtered], second[filtered]
         else:
-            pairs = local_shape[model.shape_collision_filter_pairs_array()]
-            pairs = pairs[(pairs[:, 0] >= 0) & (pairs[:, 1] >= 0)]
+            local_shape = np.full(model.shape_count, -1, dtype=np.int64)
+            local_shape[shapes] = np.arange(len(shapes))
+            chunks = [
+                local_shape[pairs]
+                for pairs in model._shape_collision_filter_pairs.iter_selected_pairs(shapes, model.shape_count)
+                if len(pairs)
+            ]
+            pairs = np.concatenate(chunks) if chunks else np.empty((0, 2), dtype=np.int64)
             pairs = pairs[shape_row[pairs[:, 0]] != shape_row[pairs[:, 1]]]
             first, second = pairs[:, 0], pairs[:, 1]
         row_a, row_b = shape_row[first], shape_row[second]
@@ -8065,7 +8069,7 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
     @staticmethod
     def _find_static_collision_filter_pairs(model: Model, selected_shapes: np.ndarray) -> list[tuple[int, int]]:
         """Find world-owned shape/whole-body filters representable as native excludes."""
-        filters = model.shape_collision_filter_pairs
+        filters = model._shape_collision_filter_pairs
         if not filters:
             return []
         shape_body = model.shape_body.numpy()
@@ -8091,11 +8095,8 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
 
         # If the filter set is smaller than the full template cross product,
         # count its selected pairs in bounded chunks without scanning them in Python.
-        selected = np.zeros(model.shape_count, dtype=bool)
-        selected[selected_shapes] = True
         counts = {}
-        for chunk in model._shape_collision_filter_pairs.iter_chunks():
-            pairs = chunk[selected[chunk].all(axis=1)]
+        for pairs in filters.iter_selected_pairs(selected_shapes, model.shape_count):
             owners = shape_body[pairs]
             cross = (owners[:, 0] < 0) != (owners[:, 1] < 0)
             for (a, b), (body_a, body_b) in zip(pairs[cross], owners[cross], strict=True):
@@ -8235,13 +8236,11 @@ class SolverMuJoCo(SolverBase, CouplingInterface):
             filter_pairs = np.column_stack((selected_shapes[shape_a], selected_shapes[shape_b]))
             filter_pairs = filter_pairs[model.shape_collision_filter_mask(filter_pairs)]
         else:
-            selected = np.zeros(model.shape_count, dtype=bool)
-            selected[selected_shapes] = True
-            chunks = []
-            for pairs in model._shape_collision_filter_pairs.iter_chunks():
-                matching = pairs[selected[pairs[:, 0]] & selected[pairs[:, 1]]]
-                if len(matching):
-                    chunks.append(matching)
+            chunks = [
+                pairs
+                for pairs in model._shape_collision_filter_pairs.iter_selected_pairs(selected_shapes, model.shape_count)
+                if len(pairs)
+            ]
             filter_pairs = np.concatenate(chunks) if chunks else np.empty((0, 2), dtype=np.int32)
         if filter_pairs.shape[0] == 0:
             return True

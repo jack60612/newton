@@ -14,6 +14,7 @@ from newton._src.solvers.mujoco.collision_masks import (
     verify_collision_mask_compilation,
     verify_newton_collision_graph_compilation,
 )
+from newton._src.solvers.mujoco.geometry import build_shape_layout, compile_layout_collision_masks
 
 
 class TestCollisionMaskCompiler(unittest.TestCase):
@@ -102,6 +103,22 @@ class TestCollisionMaskCompiler(unittest.TestCase):
                 ):
                     expected.add((shape_a, shape_b))
         self.assertEqual(actual, expected)
+
+    def test_shared_world_filters_cannot_match_by_pair_count_alone(self):
+        """Reject equally sized collision filters with different pairs across worlds."""
+        builder = newton.ModelBuilder()
+        for pair in ((0, 1), (0, 2)):
+            world = newton.ModelBuilder()
+            for _ in range(3):
+                world.add_shape_sphere(world.add_body(), radius=0.1)
+            world.add_shape_collision_filter_pair(*pair)
+            builder.add_world(world)
+        model = builder.finalize(device="cpu")
+        layout = build_shape_layout(
+            model, skip_visual_only_geoms=True, include_sites=False, required_shapes=set(), match_collision_flags=True
+        )
+        with self.assertRaisesRegex(ValueError, "collision filters differ in world"):
+            compile_layout_collision_masks(model, layout)
 
     def test_prefiltered_pairs_reduce_generated_exclusions(self):
         """Avoid regenerating exclusions already handled by structural filtering."""
