@@ -1269,16 +1269,16 @@ def parse_usd(
 
     bodies_with_visual_shapes: set[int] = set()
     body_site_frame_cache = {}
+    visual_body_inverse: dict[int, wp.mat44] = {}
 
-    def _get_prim_world_mat(prim, articulation_root_xform, incoming_world_xform):
+    def _get_prim_world_mat(prim, articulation_root_xform, apply_incoming: bool):
         prim_world_mat = usd.get_transform_matrix(prim, local=False, xform_cache=xform_cache)
         if articulation_root_xform is not None:
             rebase_mat = _xform_to_mat44(wp.transform_inverse(articulation_root_xform))
             prim_world_mat = rebase_mat @ prim_world_mat
-        if incoming_world_xform is not None:
+        if apply_incoming:
             # Apply the incoming world transform in model space (static shapes or when using body_xform).
-            incoming_mat = _xform_to_mat44(incoming_world_xform)
-            prim_world_mat = incoming_mat @ prim_world_mat
+            prim_world_mat = incoming_world_matrix @ prim_world_mat
         return prim_world_mat
 
     def _load_visual_shape_children(
@@ -1362,12 +1362,15 @@ def parse_usd(
         prim_world_mat = _get_prim_world_mat(
             prim,
             articulation_root_xform,
-            incoming_world_xform if (parent_body_id == -1 or body_xform is not None) else None,
+            parent_body_id == -1 or body_xform is not None,
         )
         if body_xform is not None:
-            # Use the body transform used by the builder to avoid USD/physics pose mismatches.
-            body_world_mat = _xform_to_mat44(body_xform)
-            rel_mat = wp.inverse(body_world_mat) @ prim_world_mat
+            # Use the unchanged builder pose for every visual and site of this body.
+            inverse = visual_body_inverse.get(parent_body_id)
+            if inverse is None:
+                inverse = wp.inverse(_xform_to_mat44(body_xform))
+                visual_body_inverse[parent_body_id] = inverse
+            rel_mat = inverse @ prim_world_mat
         else:
             rel_mat = prim_world_mat
 
@@ -1533,7 +1536,8 @@ def parse_usd(
                                 subset_shape_id,
                             )
                 else:
-                    mesh = visuals.get_mesh_with_visual_material(prim, path_name=path_name)
+                    # Mass resolution uses enabled colliders, never this zero-density visual.
+                    mesh = visuals.get_mesh_with_visual_material(prim, path_name=path_name, compute_inertia=False)
                     shape_id = builder.add_shape_mesh(
                         parent_body_id,
                         xform=xform,
@@ -1819,6 +1823,7 @@ def parse_usd(
         incoming_world_xform = axis_xform
     else:
         incoming_world_xform = wp.transform(*xform) * axis_xform
+    incoming_world_matrix = _xform_to_mat44(incoming_world_xform)
 
     if scene_gravity_direction is not None:
         gravity_direction = wp.vec3(*scene_gravity_direction)
@@ -1892,7 +1897,7 @@ def parse_usd(
         root_prim,
         ignore_paths=ignore_paths,
         xform_cache=xform_cache,
-        incoming_world_mat=_xform_to_mat44(incoming_world_xform),
+        incoming_world_mat=incoming_world_matrix,
         linear_unit=linear_unit,
         mass_unit=mass_unit,
         scene_preflight=_preflight_mpm_scene,
@@ -2855,9 +2860,9 @@ def parse_usd(
             local_rot = usd.value_to_warp(joint_prim.GetAttribute(f"physics:localRot{side}").Get())
             local_pose = wp.transform(local_pos, local_rot)
             if target_path in ("", "/"):
-                target_mat = _xform_to_mat44(incoming_world_xform)
+                target_mat = incoming_world_matrix
             else:
-                target_mat = _get_prim_world_mat(stage.GetPrimAtPath(target_path), None, incoming_world_xform)
+                target_mat = _get_prim_world_mat(stage.GetPrimAtPath(target_path), None, True)
             # Non-uniform scale followed by a rotated local joint can introduce
             # shear. Strip it from the full frame using USD's rigid-pose rule,
             # but retain the full affine translation (including local offsets).

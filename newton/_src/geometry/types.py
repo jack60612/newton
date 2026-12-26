@@ -889,10 +889,11 @@ class Mesh:
         # ``_collision_edges`` is indexed against the *original* topology
         # so it must not survive a geometry-changing copy.
         topology_changed = vertices is not None or indices is not None
+        # The constructor owns the geometry buffers; do not copy them twice.
         if vertices is None:
-            vertices = self.vertices.copy()
+            vertices = self.vertices
         if indices is None:
-            indices = self.indices.copy()
+            indices = self.indices
         # Read-only textures, including UDIM atlases, can be shared between meshes.
         texture = (
             self._texture
@@ -912,8 +913,8 @@ class Mesh:
             compute_inertia=recompute_inertia,
             is_solid=self.is_solid,
             maxhullvert=self.maxhullvert,
-            normals=self.normals.copy() if self.normals is not None else None,
-            uvs=self.uvs.copy() if self.uvs is not None else None,
+            normals=self.normals,
+            uvs=self.uvs,
             color=self.color,
             opacity=self.opacity,
             texture=texture,

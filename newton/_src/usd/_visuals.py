@@ -94,8 +94,8 @@ class _UsdVisuals:
         self._udim_resolved = False
         self.material_props_cache: dict[str, dict[str, Any]] = {}
         self._color_texture_cache = usd._ColorTextureCache()
-        self.mesh_cache: dict[tuple[str, bool, bool], Mesh] = {}
-        self.material_mesh_cache: dict[tuple[str | None, ...], Mesh] = {}
+        self.mesh_cache: dict[tuple[str, str | None, bool, bool, bool], Mesh] = {}
+        self.material_mesh_cache: dict[tuple, Mesh] = {}
         self.uv_primvar_name_cache: dict[str, str | None] = {}
         # Subset index (-1 for the uncovered-face fallback) and render mesh per instanced mesh.
         self.subset_mesh_cache: dict[tuple, list[tuple[int, Mesh]]] = {}
@@ -123,13 +123,20 @@ class _UsdVisuals:
             self.uv_primvar_name_cache[prim_path] = _resolve_material_uv_primvar_name(prim)
         return _geometry_path(prim), self.uv_primvar_name_cache[prim_path]
 
-    def get_mesh_cached(self, prim: Usd.Prim, *, load_uvs: bool = False, load_normals: bool = False) -> Mesh:
+    def get_mesh_cached(
+        self,
+        prim: Usd.Prim,
+        *,
+        load_uvs: bool = False,
+        load_normals: bool = False,
+        compute_inertia: bool = True,
+    ) -> Mesh:
         """Load and cache mesh data to avoid repeated expensive USD mesh extraction.
 
         Instance proxies of one USD prototype share the cache entry, since their
         geometry is authored once in the prototype.
         """
-        key = (*self._get_geometry_key(prim, load_uvs), load_uvs, load_normals)
+        key = (*self._get_geometry_key(prim, load_uvs), load_uvs, load_normals, compute_inertia)
         if key in self.mesh_cache:
             return self.mesh_cache[key]
 
@@ -138,6 +145,7 @@ class _UsdVisuals:
             prim,
             load_uvs=load_uvs,
             load_normals=load_normals,
+            compute_inertia=compute_inertia,
             load_visual_materials=False,
         )
         self.mesh_cache[key] = mesh
@@ -208,6 +216,7 @@ class _UsdVisuals:
         load_uvs: bool = False,
         load_normals: bool = False,
         maxhullvert: int | None = None,
+        compute_inertia: bool = True,
     ) -> Mesh:
         """Return a cached mesh carrying the prim's resolved visual material.
 
@@ -220,13 +229,16 @@ class _UsdVisuals:
             load_uvs: Whether to load the material-selected UV set.
             load_normals: Whether to load normals.
             maxhullvert: Hull-vertex limit to store on the mesh, or ``None`` for the default.
+            compute_inertia: Whether the caller may use the mesh for mass properties.
         """
         material_props = self.get_material_props_cached(prim)
         geometry_key = self._get_geometry_key(prim, load_uvs)
-        key = (*geometry_key, load_uvs, load_normals, maxhullvert, _material_key(material_props))
+        key = (*geometry_key, load_uvs, load_normals, compute_inertia, maxhullvert, _material_key(material_props))
         mesh = self.material_mesh_cache.get(key)
         if mesh is None:
-            mesh = self.get_mesh_cached(prim, load_uvs=load_uvs, load_normals=load_normals).copy()
+            mesh = self.get_mesh_cached(
+                prim, load_uvs=load_uvs, load_normals=load_normals, compute_inertia=compute_inertia
+            ).copy()
             sample_uvs = None
             if not load_uvs and isinstance(material_props.get("texture"), _UdimTexture):
                 # Choose the tiles from the material's UVs without unwelding the collision geometry.
@@ -237,8 +249,10 @@ class _UsdVisuals:
             self.material_mesh_cache[key] = mesh
         return mesh
 
-    def get_mesh_with_visual_material(self, prim: Usd.Prim, *, path_name: str, maxhullvert: int | None = None) -> Mesh:
-        """Load a renderable mesh without changing physics mass properties."""
+    def get_mesh_with_visual_material(
+        self, prim: Usd.Prim, *, path_name: str, compute_inertia: bool, maxhullvert: int | None = None
+    ) -> Mesh:
+        """Load the same render attributes for visual-only and colliding geometry."""
         material_props = self.get_material_props_cached(prim)
         texture = material_props.get("texture")
         _validate_cutout_uvs(prim, material_props)
@@ -247,6 +261,7 @@ class _UsdVisuals:
             load_uvs=texture is not None or material_props.get("opacity_texture") is not None,
             load_normals=True,
             maxhullvert=maxhullvert,
+            compute_inertia=compute_inertia,
         )
         _validate_cutout_mesh_uvs(mesh, material_props, path_name)
         if mesh.texture is not None and mesh.uvs is None:
@@ -397,7 +412,7 @@ class _UsdVisuals:
         # per-corner texture coordinates instead of recovering per-vertex UVs,
         # which scrambles faceVarying UV sets. UV loading unwelds vertices while
         # preserving triangle order, so the per-face subset selection still aligns.
-        mesh = self.get_mesh_cached(prim, load_uvs=True, load_normals=True)
+        mesh = self.get_mesh_cached(prim, load_uvs=True, load_normals=True, compute_inertia=False)
         for subset_path, material_props in subset_props:
             _validate_cutout_mesh_uvs(mesh, material_props, subset_path)
         triangle_face_indices = np.repeat(np.arange(len(face_counts), dtype=np.int32), face_counts - 2)

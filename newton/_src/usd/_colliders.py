@@ -455,7 +455,9 @@ def _parse_colliders(
                     if collider_is_visible or splits_off_visual_copy:
                         # Drawn colliders should render with the same visual material metadata
                         # as visual-only mesh imports.
-                        mesh = visuals.get_mesh_with_visual_material(prim, path_name=path, maxhullvert=maxhullvert)
+                        mesh = visuals.get_mesh_with_visual_material(
+                            prim, path_name=path, maxhullvert=maxhullvert, compute_inertia=True
+                        )
                     else:
                         # Not viewport-drawn, but the viewer still draws these under show_collision /
                         # show_static, so the mesh still carries the resolved material.
